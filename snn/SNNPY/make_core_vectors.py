@@ -31,7 +31,7 @@ HIDDEN_FIRST_ID, OUTPUT_FIRST_ID = INPUTS, INPUTS + HIDDEN
 LAYER1_SCALE_Q8, LAYER2_SCALE_Q8 = 13, 256
 
 REGION_REGISTERS, REGION_NEURONS, REGION_WEIGHTS = 0x0, 0x1, 0x2
-REG_NEURONS, REG_LIF, REG_DESTINATIONS, REG_PROJECTION = 1, 2, 3, 16
+REG_NEURONS, REG_LIF, REG_DESTINATIONS, REG_SPIKE_TARGETS, REG_PROJECTION = 1, 2, 3, 4, 16
 
 
 def core_address(region, word):
@@ -68,7 +68,7 @@ def simulate(pixels, w1, b1, w2, b2, timesteps, pipelined):
     return class_counts
 
 
-def node_image(segments, w1, b1, w2, b2):
+def node_image(segments, w1, b1, w2, b2, spike_target_mask):
     """PKT_WR (address, data) list for one node. segments: [(layer, first_neuron_in_layer, count)]."""
     writes, weights, params, projections = [], [], [], []
     first_id = None
@@ -88,6 +88,8 @@ def node_image(segments, w1, b1, w2, b2):
     writes.append((core_address(REGION_REGISTERS, REG_NEURONS), (len(params) << 32) | first_id))
     writes.append((core_address(REGION_REGISTERS, REG_LIF), (BETA_Q15 << 32) | (THRESHOLD & 0xFFFFFFFF)))
     writes.append((core_address(REGION_REGISTERS, REG_DESTINATIONS), (0x00 << 8) | 0xFF))
+    # hidden spikes go only to the boards that host the next layer (unicast copies, no broadcast)
+    writes.append((core_address(REGION_REGISTERS, REG_SPIKE_TARGETS), spike_target_mask))
     for index, (source_first, source_count, base, target_first, target_count) in enumerate(projections):
         writes.append((core_address(REGION_REGISTERS, REG_PROJECTION + 2 * index), (source_count << 32) | source_first))
         writes.append((core_address(REGION_REGISTERS, REG_PROJECTION + 2 * index + 1),
@@ -154,8 +156,11 @@ def main():
 
     for old in out.glob("core_load_node*.hex"):
         old.unlink()
-    for node, segments in enumerate(PARTITIONS[args.partition]):
-        writes, weight_count = node_image(segments, w1, b1, w2, b2)
+    partition = PARTITIONS[args.partition]
+    layer2_nodes = [node for node, segments in enumerate(partition) if any(layer == 2 for layer, _, _ in segments)]
+    spike_target_mask = sum(1 << node for node in layer2_nodes)
+    for node, segments in enumerate(partition):
+        writes, weight_count = node_image(segments, w1, b1, w2, b2, spike_target_mask)
         lines = [f"{address:016x}{data:016x}\n" for address, data in writes] + ["f" * 32 + "\n"]
         (out / f"core_load_node{node}.hex").write_text("".join(lines))
         report.append(f"node {node}: {len(writes)} writes, {weight_count} weights, segments {segments}")

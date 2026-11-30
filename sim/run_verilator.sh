@@ -21,7 +21,7 @@ MSYS_BASH=/c/msys64/usr/bin/bash.exe
 vl() { "$MSYS_BASH" -lc "export MSYSTEM=UCRT64 PATH=/ucrt64/bin:\$PATH; $*"; }
 
 # test lists and sources come from run_all.sh (single source of truth)
-eval "$(sed -n '/^RTL=/p; /^CORE_ONLY=/p; /^CORE_RTL=/p; /^declare -A TB=(/,/^)/p; /^declare -A TOP=/p; /^declare -A DEFS=/p; /^FABRIC_TESTS=/,/"$/p; /^CORE_TESTS=/,/"$/p' sim/run_all.sh)"
+eval "$(sed -n '/^RTL=/p; /^CORE_ONLY=/p; /^CORE_RTL=/p; /^declare -A TB=(/,/^)/p; /^declare -A TOP=/,/)$/p; /^declare -A DEFS=/p; /^declare -A PRE=/p; /^declare -A ARGS=/p; /^FABRIC_TESTS=/,/"$/p; /^CORE_TESTS=/,/"$/p' sim/run_all.sh)"
 
 OUT="${TEMP:-/tmp}/snn_vl"
 mkdir -p "$OUT"
@@ -43,12 +43,18 @@ for t in $FABRIC_TESTS $CORE_TESTS; do
   printf '%-28s ' "$t"
   start=$SECONDS
   obj="$OUT/$t"
+  if [[ -n "${PRE[$t]:-}" ]] && ! bash "${PRE[$t]}" "$OUT" > "$OUT/$t.pre.log" 2>&1; then
+    if grep -q "Permission denied" "$OUT/$t.pre.log"; then
+      echo "BLOCKED (Windows Smart App Control refused the host program)"; blocked=$((blocked+1)); continue
+    fi
+    echo "PRE-STEP ERROR (see $OUT/$t.pre.log)"; fail=$((fail+1)); continue
+  fi
   if ! vl "cd '$ROOT' && verilator $VFLAGS ${DEFS[$t]:-} --top-module ${TOP[$t]:-$t} --Mdir '$obj' -o sim $src ${TB[$t]}" \
         > "$OUT/$t.build.log" 2>&1; then
     echo "BUILD ERROR (see $OUT/$t.build.log)"; fail=$((fail+1)); continue
   fi
   built=$((SECONDS-start))
-  (cd "$rundir" && "$obj/sim.exe" > "$OUT/$t.log" 2>&1) 2>>"$OUT/$t.log"
+  (cd "$rundir" && "$obj/sim.exe" $(eval echo "${ARGS[$t]:-}") > "$OUT/$t.log" 2>&1) 2>>"$OUT/$t.log"
   if grep -q "Permission denied" "$OUT/$t.log"; then
     # Windows Smart App Control refuses unsigned executables without cloud reputation;
     # every freshly compiled model is such a file. Not a test result.

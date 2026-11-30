@@ -45,8 +45,10 @@ declare -A TB=(
   [tb_snn_barrier_master]="sim/tb_snn_barrier_master.sv"
   [tb_snn_system]="sim/aurora_channel_model.sv sim/tb_snn_system.sv"
   [tb_snn_pmod_link_phy]="sim/tb_snn_pmod_link_phy.sv"
-  [tb_snn_system_pmod]="sim/tb_snn_system.sv"
+  [tb_snn_system_pmod]="sim/pmod_cable_model.sv sim/tb_snn_system.sv"
   [tb_snn_system_mnist]="$CORE_ONLY sim/aurora_channel_model.sv sim/tb_snn_system_mnist.sv"
+  [tb_snn_system_mnist_host]="$CORE_ONLY sim/aurora_channel_model.sv sim/tb_snn_system_mnist.sv"
+  [tb_snn_system_mnist_pmod]="$CORE_ONLY rtl/snn_fpga_top_aup_zu3.sv sim/pmod_cable_model.sv sim/tb_snn_system_mnist.sv"
   [tb_snn_lif_neuron]="snn/SNNTB/tb_snn_lif_neuron.sv"
   [tb_snn_lif_dense_fixed_scale]="snn/SNNTB/tb_snn_lif_dense_fixed_scale.sv"
   [tb_snn_lif_dense_layer]="snn/SNNTB/tb_snn_lif_dense_layer.sv"
@@ -56,26 +58,36 @@ declare -A TB=(
   [tb_snn_neuron_core_mnist]="snn/SNNTB/tb_snn_neuron_core_mnist.sv"
 )
 # tests that reuse another testbench: top module and extra defines
-declare -A TOP=( [tb_snn_system_pmod]="tb_snn_system" )
-declare -A DEFS=( [tb_snn_system_pmod]="-DPMOD_LINK" )
+declare -A TOP=( [tb_snn_system_pmod]="tb_snn_system" [tb_snn_system_mnist_pmod]="tb_snn_system_mnist"
+                  [tb_snn_system_mnist_host]="tb_snn_system_mnist" )
+# tests that need a step before simulation, and simulator arguments ($OUT = log directory)
+declare -A PRE=( [tb_snn_system_mnist_host]="sw/snn_host/sim/record.sh" )
+declare -A ARGS=( [tb_snn_system_mnist_host]="+HOST_SCRIPT=\$OUT/host_script.txt" )
+declare -A DEFS=( [tb_snn_system_pmod]="-DPMOD_LINK" [tb_snn_system_mnist_pmod]="-DPMOD_LINK" )
 
 FABRIC_TESTS="tb_snn_progress_watchdog tb_snn_dual_clock_fifo tb_snn_unsigned_divider tb_snn_node_config_regs
               tb_snn_waterfall_allocator tb_snn_link_bridge tb_snn_chain_router tb_snn_node_controller
-              tb_snn_barrier_master tb_snn_system tb_snn_pmod_link_phy tb_snn_system_pmod tb_snn_system_mnist"
+              tb_snn_barrier_master tb_snn_system tb_snn_pmod_link_phy tb_snn_system_pmod tb_snn_system_mnist tb_snn_system_mnist_pmod tb_snn_system_mnist_host"
 CORE_TESTS="tb_snn_lif_neuron tb_snn_lif_dense_fixed_scale tb_snn_lif_dense_layer tb_snn_mnist_top tb_snn_mnist_top_golden
             tb_snn_neuron_core tb_snn_neuron_core_mnist"
 
 filter="${1:-}"
-pass=0; fail=0
+pass=0; fail=0; blocked=0
 for t in $FABRIC_TESTS $CORE_TESTS; do
   [[ -n "$filter" && "$t" != *"$filter"* ]] && continue
   if [[ " $(echo $CORE_TESTS) " == *" $t "* ]]; then src="$CORE_RTL"; rundir="$ROOT/snn"; else src="$RTL"; rundir="$ROOT"; fi
   printf '%-28s ' "$t"
   start=$SECONDS
+  if [[ -n "${PRE[$t]:-}" ]] && ! bash "${PRE[$t]}" "$OUT" > "$OUT/$t.pre.log" 2>&1; then
+    if grep -q "Permission denied" "$OUT/$t.pre.log"; then
+      echo "BLOCKED (Windows Smart App Control refused the host program)"; blocked=$((blocked+1)); continue
+    fi
+    echo "PRE-STEP ERROR (see $OUT/$t.pre.log)"; fail=$((fail+1)); continue
+  fi
   if ! iverilog -g2012 ${DEFS[$t]:-} -s "${TOP[$t]:-$t}" -o "$OUT/$t.vvp" $src ${TB[$t]} > "$OUT/$t.compile.log" 2>&1; then
     echo "COMPILE ERROR (see $OUT/$t.compile.log)"; fail=$((fail+1)); continue
   fi
-  (cd "$rundir" && vvp -n "$OUT/$t.vvp" > "$OUT/$t.log" 2>&1)
+  (cd "$rundir" && vvp -n "$OUT/$t.vvp" $(eval echo "${ARGS[$t]:-}") > "$OUT/$t.log" 2>&1)
   if grep -q "TEST PASSED" "$OUT/$t.log" ||
      { grep -q "^PASS:" "$OUT/$t.log" && ! grep -qE "FAIL|ERROR" "$OUT/$t.log"; }; then
     echo "PASS  ($((SECONDS-start)) s)"; pass=$((pass+1))
@@ -84,5 +96,5 @@ for t in $FABRIC_TESTS $CORE_TESTS; do
   fi
 done
 echo "----------------------------------------"
-echo "passed: $pass   failed: $fail   logs: $OUT"
+echo "passed: $pass   failed: $fail   blocked by Smart App Control: $blocked   logs: $OUT"
 [[ $fail -eq 0 ]]

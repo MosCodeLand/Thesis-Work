@@ -29,10 +29,12 @@ module snn_simple_dual_port_ram #(
     logic [DATA_WIDTH-1:0] memory [DEPTH];                     //! storage
     logic [DATA_WIDTH-1:0] read_data_reg = '0;                 //! output register for o_read_data
 
-    //! Power-up contents
+    //! Power-up contents (block RAM powers up as zero, so the zero loop is for simulation only)
     initial begin : load_initial_contents
         if (INIT_FILE != "") $readmemh(INIT_FILE, memory);
+`ifndef SYNTHESIS
         else for (int address = 0; address < DEPTH; address++) memory[address] = '0;
+`endif
     end
 
     // ---------------- Ports ----------------

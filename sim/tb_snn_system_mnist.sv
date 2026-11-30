@@ -13,6 +13,8 @@
 //!   load: JOB_ASSIGN, PKT_WR frames (consecutive addresses grouped), LOAD_END per node -> STATUS.loaded
 //!   per image: PKT_WR clear to every node, one broadcast persistent PKT_SPIKE frame with the image,
 //!              CTRL.start (25 timesteps), wait STATUS.finished, compare the PKT_OUT counts per class.
+//! -DPMOD_LINK: every board is a complete snn_fpga_top_aup_zu3 (fabric node + core inside),
+//! joined by Pmod cable models (JB -> JA) on their own 50 MHz link clocks: the board top-level test.
 //! Run from the repository root. Plusargs: +IMAGES=<n> (default 3).
 module tb_snn_system_mnist import snn_pkg::*;;
     localparam int    N            = 3;                                   //! FPGAs
@@ -34,6 +36,21 @@ module tb_snn_system_mnist import snn_pkg::*;;
     logic        pup [2*N], prq [2*N];                                                                  //! channel up, reset request
     logic [1:0]  cable_up = 2'b00;                                        //! cables plugged in
 
+`ifdef PMOD_LINK
+    // per board, per Pmod (n*2+p): pads. cable 0: FPGA1.JB (3) <-> FPGA0.JA (0), cable 1: FPGA0.JB (1) <-> FPGA2.JA (4)
+    logic [7:0]   pi [2*N], po [2*N], poe [2*N];                          //! Pmod pad in / out / output enable
+    logic [N-1:0] lclk = '0;                                              //! per-board 50 MHz link clocks (slightly different)
+    always #10.000 lclk[0] = ~lclk[0];
+    always #10.003 lclk[1] = ~lclk[1];
+    always #9.997  lclk[2] = ~lclk[2];
+    logic [1:0]   contention;                                             //! both cable ends driving one wire
+    pmod_cable_model #(.D0(0.3)) u_cable_0 (.i_ok(cable_up[0]), .i_xo(po[3]), .i_xoe(poe[3]), .i_yo(po[0]), .i_yoe(poe[0]),
+                                            .o_xi(pi[3]), .o_yi(pi[0]), .o_contention(contention[0]));
+    pmod_cable_model #(.D0(0.5)) u_cable_1 (.i_ok(cable_up[1]), .i_xo(po[1]), .i_xoe(poe[1]), .i_yo(po[4]), .i_yoe(poe[4]),
+                                            .o_xi(pi[1]), .o_yi(pi[4]), .o_contention(contention[1]));
+    assign pi[2] = poe[2] & po[2];                                         // unplugged Pmods: pull-downs
+    assign pi[5] = poe[5] & po[5];
+`else
     // cable 0: FPGA1.B (3) <-> FPGA0.A (0)   cable 1: FPGA0.B (1) <-> FPGA2.A (4)
     aurora_channel_model #(.LATENCY_CYCLES(20), .RANDOM_SEED(11)) channel_0_xy (
         .i_user_clk(uclk), .i_channel_up(cable_up[0]),
@@ -56,6 +73,7 @@ module tb_snn_system_mnist import snn_pkg::*;;
     // unconnected ports: FPGA1.A (2), FPGA2.B (5)
     assign pup[2] = 1'b0; assign prx_v[2] = 1'b0; assign prx_d[2] = '0; assign prx_k[2] = 8'hFF; assign prx_l[2] = 1'b0; assign ptx_r[2] = 1'b0;
     assign pup[5] = 1'b0; assign prx_v[5] = 1'b0; assign prx_d[5] = '0; assign prx_k[5] = 8'hFF; assign prx_l[5] = 1'b0; assign ptx_r[5] = 1'b0;
+`endif
 
     // status per FPGA
     logic [7:0] nid [N], nnum [N];                                        //! node ID, node count
@@ -79,6 +97,31 @@ module tb_snn_system_mnist import snn_pkg::*;;
             logic [31:0] tick_t, cur_t, rdata;
             logic        awready, wready, bvalid, arready, rvalid;
 
+`ifdef PMOD_LINK
+            snn_fpga_top_aup_zu3 #(.IS_MASTER(g == 0), .MAX_NEURONS(128), .WEIGHT_DEPTH(65536)) u_fpga (
+                .i_rst(rst), .i_sys_clk(sclk[g]), .i_link_clk(lclk[g]),
+                .i_pmod_a_pin_in(pi[2*g]), .o_pmod_a_pin_out(po[2*g]), .o_pmod_a_pin_output_enable(poe[2*g]),
+                .i_pmod_b_pin_in(pi[2*g+1]), .o_pmod_b_pin_out(po[2*g+1]), .o_pmod_b_pin_output_enable(poe[2*g+1]),
+                .i_link_role_swap(2'b00), .o_link_status(),
+                .i_s_axi_cfg_awaddr(8'd0), .i_s_axi_cfg_awvalid(1'b0), .o_s_axi_cfg_awready(),
+                .i_s_axi_cfg_wdata(32'd0), .i_s_axi_cfg_wstrb(4'hF), .i_s_axi_cfg_wvalid(1'b0), .o_s_axi_cfg_wready(),
+                .o_s_axi_cfg_bresp(), .o_s_axi_cfg_bvalid(), .i_s_axi_cfg_bready(1'b1),
+                .i_s_axi_cfg_araddr(8'd0), .i_s_axi_cfg_arvalid(1'b0), .o_s_axi_cfg_arready(), .o_s_axi_cfg_rdata(),
+                .o_s_axi_cfg_rresp(), .o_s_axi_cfg_rvalid(), .i_s_axi_cfg_rready(1'b1),
+                .i_s_axi_bar_awaddr(b_awaddr), .i_s_axi_bar_awvalid(g == 0 ? b_awvalid : 1'b0), .o_s_axi_bar_awready(awready),
+                .i_s_axi_bar_wdata(b_wdata), .i_s_axi_bar_wstrb(4'hF), .i_s_axi_bar_wvalid(g == 0 ? b_wvalid : 1'b0),
+                .o_s_axi_bar_wready(wready), .o_s_axi_bar_bresp(), .o_s_axi_bar_bvalid(bvalid), .i_s_axi_bar_bready(b_bready),
+                .i_s_axi_bar_araddr(b_araddr), .i_s_axi_bar_arvalid(g == 0 ? b_arvalid : 1'b0), .o_s_axi_bar_arready(arready),
+                .o_s_axi_bar_rdata(rdata), .o_s_axi_bar_rresp(), .o_s_axi_bar_rvalid(rvalid), .i_s_axi_bar_rready(b_rready),
+                .o_irq(),
+                .i_host_in_tdata(hi_d), .i_host_in_tlast(hi_l), .i_host_in_tvalid(g == 0 ? hi_v : 1'b0), .o_host_in_tready(hir),
+                .o_host_out_tdata(hod), .o_host_out_tlast(hol), .o_host_out_tuser(hou), .o_host_out_tvalid(hov),
+                .i_host_out_tready(g == 0 ? ho_r : 1'b1),
+                .i_enumeration_start(1'b0),
+                .o_node_id(nid[g]), .o_num_nodes(nnum[g]), .o_enumeration_done(edone[g]), .o_link_up(),
+                .o_route_dropped_frame_count(), .o_watchdog_event_pulses(),
+                .o_core_dropped_frame_count(), .o_core_send_watchdog_pulse(), .o_core_config_error());
+`else
             snn_node_top #(.IS_MASTER(g == 0), .NEURON_CAPACITY(32'd128), .SYNAPSE_CAPACITY(32'd65536),
                            .AUTO_ENUMERATION_DELAY_CYCLES(3000), .LINK_WATCHDOG_CYCLES(200000),
                            .TICK_WATCHDOG_CYCLES(2000000)) u_fpga (
@@ -124,7 +167,8 @@ module tb_snn_system_mnist import snn_pkg::*;;
                 .i_core_tick_pulse(tick), .i_core_tick_timestep(tick_t), .o_core_tick_done(tick_done), .o_core_timestep(cur_t),
                 .i_weight_write_valid(wv), .i_weight_write_addr(wa), .i_weight_write_data(wd),
                 .o_weight_write_ready(wrdy), .o_weight_memory_idle(widle),
-                .o_dropped_frame_count(), .o_send_watchdog_pulse());
+                .o_dropped_frame_count(), .o_send_watchdog_pulse(), .o_config_error());
+`endif
 
             if (g == 0) begin : m
                 assign hi_r = hir; assign ho_d = hod; assign ho_l = hol; assign ho_u = hou; assign ho_v = hov;
@@ -235,10 +279,71 @@ module tb_snn_system_mnist import snn_pkg::*;;
         else $display("ok   %s", m);
     endtask
 
+    //! After a run: waits for the last output frames, compares the class counts with the golden model
+    task automatic check_image(input int image, inout int mismatches, inout int correct);
+        int prediction;
+        repeat (500) @(posedge sclk[0]);                             // last output frames reach the host
+        prediction = 0;
+        for (int c = 0; c < 10; c++) begin
+            if (class_counts[c] != golden_counts[10 * image + c]) begin
+                $display("ERROR: image %0d class %0d: RTL %0d spikes, golden %0d", image, c, class_counts[c],
+                         golden_counts[10 * image + c]);
+                mismatches++;
+            end
+            if (class_counts[c] > class_counts[prediction]) prediction = c;
+        end
+        if (prediction == labels[image]) correct++;
+        $display("%t: image %0d: label %0d predicted %0d", $time, image, labels[image], prediction);
+    endtask
+
+    //! Replays a command file recorded by sw/snn_host/sim/snn_host_record.c (the real A53 host code)
+    task automatic replay_host_script(input string path, output int images, inout int mismatches, inout int correct);
+        int          fd, beats, polls, image, max_polls;
+        string       command;
+        logic [31:0] offset, value, mask, v;
+        logic [63:0] beat;
+        images = 0;
+        fd = $fopen(path, "r");
+        if (fd == 0) begin $display("ERROR: cannot open host script %s", path); mismatches++; return; end
+        while ($fscanf(fd, "%s", command) == 1) begin
+            if (command == "W") begin                                // barrier register write
+                void'($fscanf(fd, "%h %h", offset, value));
+                axw(offset[7:0], value);
+            end else if (command == "S") begin                       // wait for a STATUS bit
+                void'($fscanf(fd, "%h %d", mask, max_polls));
+                polls = 0;
+                do begin
+                    axr(STATUS, v); polls++;
+                    if ((v & mask) == 0) repeat (200) @(posedge sclk[0]);
+                end while ((v & mask) == 0 && polls < max_polls);
+                if ((v & mask) == 0 || v[12:8] != 0) begin
+                    $display("ERROR: host script: STATUS %h after waiting for %h", v, mask); mismatches++;
+                end
+            end else if (command == "F") begin                       // host DMA frame
+                void'($fscanf(fd, "%d", beats));
+                for (int k = 0; k < beats; k++) begin
+                    void'($fscanf(fd, "%h", beat));
+                    hsend(beat, k == beats - 1);
+                end
+            end else if (command == "R") begin                       // start counting an image
+                void'($fscanf(fd, "%d", image));
+                for (int c = 0; c < 10; c++) class_counts[c] = 0;
+            end else if (command == "C") begin                       // compare an image
+                void'($fscanf(fd, "%d", image));
+                check_image(image, mismatches, correct);
+                images++;
+            end else begin
+                $display("ERROR: host script: unknown command %s", command); mismatches++;
+            end
+        end
+        $fclose(fd);
+    endtask
+
     initial begin : stimulus
         logic [31:0] v;
         int images, word, count, sent, frame, prediction, correct, mismatches, polls;
         logic [31:0] entry [2];
+        string       host_script;
         images = 3;
         if ($value$plusargs("IMAGES=%d", images)) ;
         $readmemh({VECTORS, "input_spikes.hex"}, input_words);
@@ -252,6 +357,13 @@ module tb_snn_system_mnist import snn_pkg::*;;
         #2000;
         chk(nid[0] == 0 && nid[1] == 1 && nid[2] == 2 && nnum[0] == 3, "chain enumerated: FPGA1 (1) - master (0) - FPGA2 (2)");
 
+        correct = 0; mismatches = 0;
+        if ($value$plusargs("HOST_SCRIPT=%s", host_script)) begin
+        // ---- the real host code (sw/snn_host) drives the system ----
+        $display("replaying host script %s", host_script);
+        replay_host_script(host_script, images, mismatches, correct);
+        chk(images > 0, "host script ran at least one image");
+        end else begin
         // ---- load the three cores ----
         axw(JOB, 32'd1); axw(NODES, 32'd3); axw(STEPS, 32'(TIMESTEPS)); axw(TMO, 32'd4000000);
         axw(CTRL, 32'h1);
@@ -261,7 +373,7 @@ module tb_snn_system_mnist import snn_pkg::*;;
         chk(v[1], "all 3 cores acknowledged their weights: loaded");
 
         // ---- inference ----
-        word = 0; correct = 0; mismatches = 0;
+        word = 0;
         for (int image = 0; image < images; image++) begin
             for (int n = 0; n < N; n++) begin                        // clear every core
                 hsend(mk_hdr(PKT_WR, 8'(n), 8'd0, 8'd2, 32'd0), 1'b0);
@@ -286,18 +398,8 @@ module tb_snn_system_mnist import snn_pkg::*;;
             polls = 0;
             do begin axr(STATUS, v); polls++; repeat (200) @(posedge sclk[0]); end while (!v[3] && polls < 20000);
             if (!v[3] || v[11:8] != 0) begin $display("ERROR: image %0d: run did not finish cleanly, STATUS %h", image, v); mismatches++; end
-            repeat (500) @(posedge sclk[0]);                         // last output frames reach the host
-            prediction = 0;
-            for (int c = 0; c < 10; c++) begin
-                if (class_counts[c] != golden_counts[10 * image + c]) begin
-                    $display("ERROR: image %0d class %0d: RTL %0d spikes, golden %0d", image, c, class_counts[c],
-                             golden_counts[10 * image + c]);
-                    mismatches++;
-                end
-                if (class_counts[c] > class_counts[prediction]) prediction = c;
-            end
-            if (prediction == labels[image]) correct++;
-            $display("%t: image %0d: label %0d predicted %0d", $time, image, labels[image], prediction);
+            check_image(image, mismatches, correct);
+        end
         end
         chk(mismatches == 0, $sformatf("%0d images: every class count equals the golden model (3 FPGAs, spikes across the master)", images));
         chk(out_errors == 0, "every host output frame is a well-formed PKT_OUT from FPGA2");

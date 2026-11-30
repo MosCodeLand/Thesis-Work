@@ -59,13 +59,16 @@ package snn_pkg;
     //! snn_neuron_core is configured through the weight write port (PKT_WR
     //! frames): 64-bit words, byte address [2:0] ignored, region = address[27:24].
     //!
-    //! Region 0, registers (word index = address[10:3]):
+    //! Region 0, registers (word index = address[23:3]; unused indexes are ignored):
     //!   CORE_REG_CONTROL      write [0] = 1: clear the core state (membranes, accumulators,
     //!                         persistent input); weight_memory_idle stays low until done
     //!   CORE_REG_NEURONS      [31:0] global ID of local neuron 0, [47:32] local neuron count
     //!   CORE_REG_LIF          [31:0] threshold (signed, Q8: 256 = 1.0), [47:32] beta, Q15 (31130 = 0.95)
     //!   CORE_REG_DESTINATIONS [7:0] dst node of PKT_SPIKE frames (FF = broadcast),
     //!                         [15:8] dst node of PKT_OUT frames (0 = master/host)
+    //!   CORE_REG_SPIKE_TARGETS  bit n = 1: node n (0..63) gets a unicast copy of every PKT_SPIKE frame
+    //!                         (only the boards that host the next layer); 0 = one frame to the
+    //!                         CORE_REG_DESTINATIONS dst (FF = broadcast to every board)
     //!   CORE_REG_PROJECTION + 2p     projection p word 0: [31:0] first source neuron ID, [63:32] source count
     //!   CORE_REG_PROJECTION + 2p + 1 projection p word 1: [31:0] weight base (weight index),
     //!                                [47:32] first target (local neuron), [63:48] target count
@@ -84,6 +87,7 @@ package snn_pkg;
     localparam int CORE_REG_NEURONS      = 1;               //! register word: neuron ID range
     localparam int CORE_REG_LIF          = 2;               //! register word: LIF parameters
     localparam int CORE_REG_DESTINATIONS = 3;               //! register word: frame destinations
+    localparam int CORE_REG_SPIKE_TARGETS = 4;              //! register word: spike target node mask
     localparam int CORE_REG_PROJECTION   = 16;              //! register word: first projection word
 
     //! Byte address of a neuron core word: region, word index

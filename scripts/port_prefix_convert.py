@@ -40,8 +40,12 @@ def main():
         for _name, header, _body in parser.find_modules(code):
             if not header:
                 continue
+            direction = None
             for item in parser.split_top_level(code[header[0]:header[1]]):
-                if not re.match(r"\s*(input|output|inout)\b", item):
+                keyword = re.match(r"\s*(input|output|inout)\b", item)
+                if keyword:
+                    direction = keyword.group(1)
+                if direction is None:      # names after a direction keyword inherit it ("input a, b")
                     continue
                 without_dims = re.sub(r"\[[^\]]*\]", " ", item).split("=")[0]
                 identifiers = re.findall(r"[A-Za-z_]\w*", without_dims)

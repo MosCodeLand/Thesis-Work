@@ -10,7 +10,9 @@
 //!       current = (sum * scale(n)) >>> 8 + bias(n)
 //!       LIF update (snn_lif_neuron); membrane written back; bank[t mod 2][n] cleared
 //!     and records every neuron that fired (global ID = i_first_neuron_id + n),
-//!  3. sends the spikes: PKT_SPIKE frames (dst = i_spike_destination) for normal
+//!  3. sends the spikes: PKT_SPIKE frames for normal neurons, either once to
+//!     i_spike_destination (target mask 0, e.g. broadcast) or one unicast copy per
+//!     node in i_spike_target_mask (only the boards that use them), then
 //!     neurons, then PKT_OUT frames (dst = i_output_destination) for output
 //!     neurons; up to 510 spikes per frame, 2 per beat, header.arg = t,
 //!  4. pulses o_tick_done_pulse after the last frame's tlast handshake.
@@ -18,9 +20,13 @@
 //! accumulator banks once the accumulator is not processing.
 //!
 //! Bank ownership (o_bank_owned): the bank being updated while UPDATE_RUN /
-//! UPDATE_RUN_DRAIN; the persistent bank whenever not idle / waiting for input
-//! (persistent spikes are only accumulated between timesteps); all banks
-//! while clearing.
+//! UPDATE_RUN_DRAIN; the persistent bank while it is read (RUN) or cleared; all
+//! banks while clearing. Reserved (the accumulator starts no new beat on it):
+//! owned, plus EVERY bank from a clear request until its sweep has run, so a
+//! spike received after the clear is never accumulated early and then wiped.
+//! A clear that arrives during a timestep lets that timestep finish (on the
+//! flushed input) and clears right after it; the host should clear only while
+//! the network is stopped.
 //!
 //! Update FSM (update_state):
 //!   UPDATE_RESET        held while i_rst is high
@@ -38,10 +44,11 @@
 //!   UPDATE_SEND_LOAD    spike list data -> core_out register
 //!   UPDATE_SEND_BEAT    payload beat on core_out
 //!   UPDATE_DONE         o_tick_done_pulse
-//! UPDATE_SEND_HEADER / UPDATE_SEND_BEAT wait on core_out (the network): a
-//! progress watchdog (SEND_WATCHDOG_CYCLES) aborts the send and finishes the
-//! timestep so the node controller can report it; the timestep watchdog of
-//! snn_node_controller covers the whole tick as well.
+//! UPDATE_SEND_HEADER / UPDATE_SEND_BEAT wait on core_out (the network). A beat
+//! once offered is never withdrawn (AXI-Stream rule): a stall is reported by a
+//! progress watchdog (o_send_watchdog_pulse, diagnostic only); recovery belongs
+//! to snn_node_controller (TX stream watchdog, timestep watchdog -> DONE error)
+//! and the link watchdogs, which always drain the stream eventually.
 module snn_neuron_updater import snn_pkg::*; #(
     parameter int  MAX_NEURONS          = 1024,                    //! local neurons (power of 2)
     parameter int  ACCUMULATOR_WIDTH    = 32,                      //! accumulator / membrane width
@@ -64,7 +71,8 @@ module snn_neuron_updater import snn_pkg::*; #(
     input  logic [31:0]                         i_first_neuron_id,           //! global ID of local neuron 0
     input  logic signed [31:0]                  i_threshold,                 //! firing threshold
     input  logic [15:0]                         i_beta_q15,                  //! membrane decay, Q15
-    input  logic [7:0]                          i_spike_destination,         //! dst of PKT_SPIKE frames
+    input  logic [7:0]                          i_spike_destination,         //! dst of PKT_SPIKE frames when the target mask is 0
+    input  logic [63:0]                         i_spike_target_mask,         //! nodes 0..63 that get a copy of the PKT_SPIKE frames (0 = use dst)
     input  logic [7:0]                          i_output_destination,        //! dst of PKT_OUT frames
     output logic                                o_parameter_read_enable,     //! neuron parameter RAM read
     output logic [NEURON_INDEX_WIDTH-1:0]       o_parameter_read_address,    //! neuron to read
@@ -147,6 +155,11 @@ module snn_neuron_updater import snn_pkg::*; #(
     logic [NEURON_INDEX_WIDTH:0]     frame_end;                               //! end (exclusive) of the current frame
     logic [NEURON_INDEX_WIDTH:0]     frame_spikes;                            //! spikes of the next frame (combinational)
     logic                            frame_available;                         //! the current list has spikes left
+    logic [5:0]                      target_cursor;                           //! node the spike list is being sent to (mask mode)
+    logic [5:0]                      first_target;                            //! lowest node in the target mask
+    logic [5:0]                      next_target;                             //! next node in the mask after target_cursor
+    logic                            next_target_exists;                      //! the mask has a node after target_cursor
+    logic [7:0]                      spike_frame_destination;                 //! dst of the PKT_SPIKE frame being built
     logic                            beat_taken;                              //! core_out handshake
 
     logic [63:0]                     core_out_tdata_reg;                      //! output register for o_core_out_tdata
@@ -157,10 +170,13 @@ module snn_neuron_updater import snn_pkg::*; #(
 
     // ---------------- Assigns ----------------
     assign update_in_reset   = (update_state == UPDATE_RESET);
-    assign inputs_drained    = !i_input_pending[{1'b0, update_bank}] && !i_input_pending[TAG_PERSISTENT] &&
-                               !i_accumulator_fetching &&
-                               !(i_accumulator_busy && (i_accumulator_busy_tag == {1'b0, update_bank} ||
-                                                        i_accumulator_busy_tag == TAG_PERSISTENT));
+    // while a clear is pending the input is frozen (every bank reserved, spikes before the clear
+    // flushed): only the beat the accumulator is working on can still land
+    assign inputs_drained    = clear_pending ? !i_accumulator_processing :
+                               (!i_input_pending[{1'b0, update_bank}] && !i_input_pending[TAG_PERSISTENT] &&
+                                !i_accumulator_fetching &&
+                                !(i_accumulator_busy && (i_accumulator_busy_tag == {1'b0, update_bank} ||
+                                                         i_accumulator_busy_tag == TAG_PERSISTENT)));
     assign last_neuron_issue = (neuron_index == NEURON_INDEX_WIDTH'(i_neuron_count - 1'b1));
     assign last_clear        = (neuron_index == NEURON_INDEX_WIDTH'(MAX_NEURONS - 1));
     assign sending           = (update_state == UPDATE_SEND_SELECT) || (update_state == UPDATE_SEND_HEADER) ||
@@ -169,6 +185,21 @@ module snn_neuron_updater import snn_pkg::*; #(
     assign send_waiting      = core_out_tvalid_reg;
     assign beat_taken        = core_out_tvalid_reg && i_core_out_tready;
     assign frame_available   = (send_index < list_count[send_list]);
+    assign spike_frame_destination = (i_spike_target_mask == '0) ? i_spike_destination : {2'b00, target_cursor};
+
+    //! Target mask walk: lowest node, and the next node after target_cursor
+    always_comb begin : target_search
+        first_target       = '0;
+        next_target        = '0;
+        next_target_exists = 1'b0;
+        for (int node = 63; node >= 0; node--) begin
+            if (i_spike_target_mask[node]) first_target = 6'(node);
+            if (i_spike_target_mask[node] && node > int'(target_cursor)) begin
+                next_target        = 6'(node);
+                next_target_exists = 1'b1;
+            end
+        end
+    end
     assign frame_spikes      = ((list_count[send_list] - send_index) > (NEURON_INDEX_WIDTH+1)'(SPIKES_PER_FRAME)) ?
                                (NEURON_INDEX_WIDTH+1)'(SPIKES_PER_FRAME) : (list_count[send_list] - send_index);
 
@@ -241,11 +272,10 @@ module snn_neuron_updater import snn_pkg::*; #(
     );
 
     // ---------------- FSM: update ----------------
-    //! Next-state logic: stay by default; reset has priority, then the send watchdog, then the transitions
+    //! Next-state logic: stay by default; reset has priority, then the transitions
     always_comb begin : update_next_state_logic
         update_next_state = update_state;
         if (i_rst) update_next_state = UPDATE_RESET;
-        else if (send_watchdog_expired && sending) update_next_state = UPDATE_DONE;
         else case (update_state)
             UPDATE_RESET:       update_next_state = UPDATE_CLEAR;
             UPDATE_CLEAR:       if (last_clear) update_next_state = UPDATE_IDLE;
@@ -336,13 +366,17 @@ module snn_neuron_updater import snn_pkg::*; #(
     //! Walks the lists frame by frame: which list, next spike, end of the current frame
     always_ff @(posedge i_clk) begin : frame_sender
         if (update_in_reset || update_state == UPDATE_WAIT_INPUT) begin
-            send_list  <= 1'b0;
-            send_index <= '0;
-            frame_end  <= '0;
+            send_list     <= 1'b0;
+            send_index    <= '0;
+            frame_end     <= '0;
+            target_cursor <= first_target;
         end else begin
             if (update_state == UPDATE_SEND_SELECT) begin
                 if (frame_available) begin
                     frame_end <= send_index + frame_spikes;
+                end else if (send_list == 1'b0 && i_spike_target_mask != '0 && next_target_exists && list_count[0] != '0) begin
+                    target_cursor <= next_target;            // same spike list again, for the next target node
+                    send_index    <= '0;
                 end else if (send_list == 1'b0) begin
                     send_list  <= 1'b1;                      // spike list done: switch to the output list
                     send_index <= '0;
@@ -364,7 +398,7 @@ module snn_neuron_updater import snn_pkg::*; #(
         end else begin
             if (update_state == UPDATE_SEND_SELECT && update_next_state == UPDATE_SEND_HEADER) begin
                 if (send_list == 1'b0)
-                    core_out_tdata_reg <= mk_hdr(PKT_SPIKE, i_spike_destination, i_node_id, 8'((frame_spikes + 1'b1) >> 1), timestep);
+                    core_out_tdata_reg <= mk_hdr(PKT_SPIKE, spike_frame_destination, i_node_id, 8'((frame_spikes + 1'b1) >> 1), timestep);
                 else
                     core_out_tdata_reg <= mk_hdr(PKT_OUT, i_output_destination, i_node_id, 8'((frame_spikes + 1'b1) >> 1), timestep);
                 core_out_tlast_reg  <= 1'b0;
@@ -374,7 +408,7 @@ module snn_neuron_updater import snn_pkg::*; #(
                                         1'b1, list_even_read_data};
                 core_out_tlast_reg  <= (send_index + 2'd2 >= frame_end);
                 core_out_tvalid_reg <= 1'b1;
-            end else if (beat_taken || (send_watchdog_expired && sending)) begin
+            end else if (beat_taken) begin
                 core_out_tvalid_reg <= 1'b0;
             end
             tick_done_pulse_reg <= (update_state == UPDATE_DONE);
@@ -390,11 +424,10 @@ module snn_neuron_updater import snn_pkg::*; #(
                              ((update_state == UPDATE_RUN || update_state == UPDATE_RUN_DRAIN) && update_bank == 1'b1);
     assign o_bank_owned[2] = (update_state == UPDATE_RESET) || (update_state == UPDATE_CLEAR) ||
                              (update_state == UPDATE_RUN)   || (update_state == UPDATE_RUN_DRAIN);
-    // reserved: owned, or about to be (WAIT_CLEAR: finish the current beat, start no new one);
-    // persistent spikes are only accumulated between timesteps
-    assign o_bank_reserved[0] = o_bank_owned[0] || (update_state == UPDATE_WAIT_CLEAR);
-    assign o_bank_reserved[1] = o_bank_owned[1] || (update_state == UPDATE_WAIT_CLEAR);
-    assign o_bank_reserved[2] = !(update_state == UPDATE_IDLE || update_state == UPDATE_WAIT_INPUT);
+    // reserved: owned, or a clear is requested / about to sweep (finish the current beat, start no new one)
+    assign o_bank_reserved[0] = o_bank_owned[0] || clear_pending || (update_state == UPDATE_WAIT_CLEAR);
+    assign o_bank_reserved[1] = o_bank_owned[1] || clear_pending || (update_state == UPDATE_WAIT_CLEAR);
+    assign o_bank_reserved[2] = o_bank_owned[2] || clear_pending || (update_state == UPDATE_WAIT_CLEAR);
     assign o_update_bank            = update_bank;
     assign o_bank_read_enable       = (update_state == UPDATE_RUN);
     assign o_bank_read_address      = neuron_index;

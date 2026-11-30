@@ -5,6 +5,9 @@
 //! For every valid entry (source neuron s) and every projection p with
 //! first(p) <= s < first(p) + count(p), it walks the targets j = 0 .. targets(p)-1:
 //!   accumulator[tag][target_first(p) + j] += weight[base(p) + (s - first(p)) * targets(p) + j]
+//! A projection whose targets (target_first + targets > i_neuron_count) or weight
+//! rows (base + sources * targets > WEIGHT_DEPTH) do not fit is ignored and sets
+//! o_config_error (sticky until reset) instead of wrapping into other neurons.
 //! One synapse per clock. The accumulator read-modify-write is a 2-stage
 //! pipeline (issue reads -> add and write); a read that misses the write of
 //! the clock before is corrected by forwarding.
@@ -27,6 +30,7 @@ module snn_synapse_accumulator #(
     parameter int  NEURON_INDEX_WIDTH   = 10,                        //! local neuron index bits
     parameter int  WEIGHT_INDEX_WIDTH   = 17,                        //! weight index bits
     parameter int  ACCUMULATOR_WIDTH    = 32,                        //! accumulator width
+    parameter int  WEIGHT_DEPTH         = 1 << WEIGHT_INDEX_WIDTH,   //! weights stored (bound for the projection check)
     localparam int PROJECTION_INDEX_WIDTH = (PROJECTION_COUNT > 1) ? $clog2(PROJECTION_COUNT) : 1  //! projection index bits
 )(
     // ---------------- I/O ----------------
@@ -44,6 +48,7 @@ module snn_synapse_accumulator #(
     input  logic [PROJECTION_COUNT-1:0][31:0]      i_projection_weight_base,     //! per projection: weight index of source 0, target 0
     input  logic [PROJECTION_COUNT-1:0][15:0]      i_projection_target_first,    //! per projection: first local target neuron
     input  logic [PROJECTION_COUNT-1:0][15:0]      i_projection_target_count,    //! per projection: target neurons per source
+    input  logic [15:0]                            i_neuron_count,               //! local neurons in use (targets must be below)
     // bank ownership
     input  logic [2:0]                             i_bank_owned,                 //! per tag: the updater owns that bank
     // weight memory read port
@@ -62,7 +67,8 @@ module snn_synapse_accumulator #(
     output logic                                   o_busy,                       //! holding or processing a beat
     output logic                                   o_fetching,                   //! beat being fetched (tag not known yet)
     output logic                                   o_processing,                 //! working on a beat (not waiting for its bank)
-    output logic [1:0]                             o_busy_tag                    //! tag of the beat held / processed
+    output logic [1:0]                             o_busy_tag,                   //! tag of the beat held / processed
+    output logic                                   o_config_error                //! a spike hit a projection that does not fit (sticky)
 );
     // ---------------- Signals ----------------
     typedef enum logic [2:0] {
@@ -83,7 +89,12 @@ module snn_synapse_accumulator #(
     logic [31:0]                     current_entry;                               //! spike entry being matched
     logic [30:0]                     source_id;                                   //! its source neuron ID
     logic [31:0]                     source_offset;                               //! source - first(p)
-    logic                            projection_hit;                              //! current entry is a source of projection p
+    logic                            projection_hit;                              //! current entry is a source of a valid projection p
+    logic                            projection_source_match;                     //! current entry is in projection p's source range
+    logic                            projection_fits;                             //! projection p's targets and weights are in range
+    logic [16:0]                     projection_target_end;                       //! target_first + targets
+    logic [63:0]                     projection_weight_end;                       //! base + sources * targets
+    logic                            config_error_reg;                            //! output register for o_config_error
     logic                            last_match;                                  //! (entry, projection) is the last pair
     logic [WEIGHT_INDEX_WIDTH-1:0]   weight_row_base;                             //! weight index of target 0 for this spike
     logic [NEURON_INDEX_WIDTH-1:0]   target_first;                                //! first target of the row
@@ -104,9 +115,16 @@ module snn_synapse_accumulator #(
     assign current_entry  = entry_index ? beat_entries[63:32] : beat_entries[31:0];
     assign source_id      = current_entry[30:0];
     assign source_offset  = {1'b0, source_id} - i_projection_source_first[projection_index];
-    assign projection_hit = current_entry[31] && i_projection_target_count[projection_index] != 16'd0 &&
-                            {1'b0, source_id} >= i_projection_source_first[projection_index] &&
-                            source_offset < i_projection_source_count[projection_index];
+    assign projection_source_match = current_entry[31] && i_projection_target_count[projection_index] != 16'd0 &&
+                                     {1'b0, source_id} >= i_projection_source_first[projection_index] &&
+                                     source_offset < i_projection_source_count[projection_index];
+    assign projection_target_end   = {1'b0, i_projection_target_first[projection_index]} +
+                                     {1'b0, i_projection_target_count[projection_index]};
+    assign projection_weight_end   = 64'(i_projection_weight_base[projection_index]) +
+                                     64'(i_projection_source_count[projection_index]) * 64'(i_projection_target_count[projection_index]);
+    assign projection_fits         = projection_target_end <= {1'b0, i_neuron_count} &&
+                                     projection_weight_end <= 64'(WEIGHT_DEPTH);
+    assign projection_hit          = projection_source_match && projection_fits;
     assign last_match     = entry_index && projection_index == PROJECTION_INDEX_WIDTH'(PROJECTION_COUNT - 1);
     assign last_target    = (target_index == target_count - 1'b1);
     assign stage1_accumulator = (previous_write_valid && previous_write_address == stage1_target) ?
@@ -152,6 +170,7 @@ module snn_synapse_accumulator #(
             beat_entries     <= '0;
             beat_tag         <= '0;
             drop_fetched_beat <= 1'b0;
+            config_error_reg  <= 1'b0;
             entry_index      <= 1'b0;
             projection_index <= '0;
             match_done       <= 1'b0;
@@ -167,6 +186,8 @@ module snn_synapse_accumulator #(
                 projection_index <= '0;
                 match_done       <= 1'b0;
             end
+            if (accumulate_state == ACCUMULATE_MATCH && projection_source_match && !projection_fits)
+                config_error_reg <= 1'b1;
             if (accumulate_state == ACCUMULATE_MATCH) begin
                 // advance to the next pair (the hit, if any, is processed in SYNAPSES)
                 if (projection_index == PROJECTION_INDEX_WIDTH'(PROJECTION_COUNT - 1)) begin
@@ -222,4 +243,5 @@ module snn_synapse_accumulator #(
     assign o_fetching                  = (accumulate_state == ACCUMULATE_FETCH);
     assign o_processing                = o_busy && accumulate_state != ACCUMULATE_WAIT_BANK;
     assign o_busy_tag                  = beat_tag;
+    assign o_config_error              = config_error_reg;
 endmodule

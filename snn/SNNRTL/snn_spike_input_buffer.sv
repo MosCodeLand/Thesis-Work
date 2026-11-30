@@ -169,7 +169,7 @@ module snn_spike_input_buffer import snn_pkg::*; #(
     //! Output register: dropped frame counter
     always_ff @(posedge i_clk) begin : output_registers
         if (frame_in_reset) dropped_frame_count_reg <= '0;
-        else if (abort_frame || (frame_state == FRAME_HEADER && beat_taken && !i_core_in_tlast && header.ptype != PKT_SPIKE))
+        else if (abort_frame || (frame_state == FRAME_HEADER && beat_taken && header.ptype != PKT_SPIKE))
             dropped_frame_count_reg <= dropped_frame_count_reg + 1'b1;
     end
 

@@ -62,7 +62,7 @@ module tb_snn_neuron_core_mnist import snn_pkg::*;;
         .o_core_timestep(),
         .i_weight_write_valid(write_valid), .i_weight_write_addr(write_addr), .i_weight_write_data(write_data),
         .o_weight_write_ready(write_ready), .o_weight_memory_idle(memory_idle),
-        .o_dropped_frame_count(), .o_send_watchdog_pulse()
+        .o_dropped_frame_count(), .o_send_watchdog_pulse(), .o_config_error()
     );
 
     always #5 clk = ~clk;

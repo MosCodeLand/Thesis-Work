@@ -28,7 +28,7 @@
 //! high) -> CONFIG_RUN (accepts every write, one per clock). o_weight_memory_idle
 //! is low while a clear (CORE_REG_CONTROL) is pending or running.
 module snn_neuron_core import snn_pkg::*; #(
-    parameter int  MAX_NEURONS          = 1024,                     //! local neurons (power of 2)
+    parameter int  MAX_NEURONS          = 1024,                     //! local neurons (power of 2, at most 32768)
     parameter int  WEIGHT_DEPTH         = 131072,                   //! 16-bit weights (multiple of 4, power of 2)
     parameter int  PROJECTION_COUNT     = 4,                        //! projection table entries
     parameter int  INPUT_BUFFER_BEATS   = 512,                      //! input buffer, payload beats (>= 256)
@@ -66,7 +66,8 @@ module snn_neuron_core import snn_pkg::*; #(
     output logic        o_weight_memory_idle,                       //! all writes have taken effect (no clear running)
     // status
     output logic [15:0] o_dropped_frame_count,                      //! aborted / non-spike input frames dropped (wraps)
-    output logic        o_send_watchdog_pulse                       //! 1-clock pulse: core_out stalled, a frame was cut short
+    output logic        o_send_watchdog_pulse,                      //! 1-clock pulse: core_out stalled for SEND_WATCHDOG_CYCLES (diagnostic)
+    output logic        o_config_error                              //! a spike hit a projection that does not fit (sticky until reset)
 );
     // ---------------- Signals ----------------
     typedef enum logic {CONFIG_RESET, CONFIG_RUN} config_state_e;   //! config FSM states
@@ -86,6 +87,7 @@ module snn_neuron_core import snn_pkg::*; #(
     logic [15:0]                       beta_q15;                    //! membrane decay
     logic [7:0]                        spike_destination;           //! dst of PKT_SPIKE frames
     logic [7:0]                        output_destination;          //! dst of PKT_OUT frames
+    logic [63:0]                       spike_target_mask;           //! nodes that get a unicast copy of the spike frames
     logic [PROJECTION_COUNT-1:0][31:0] projection_source_first;     //! per projection: first source ID
     logic [PROJECTION_COUNT-1:0][31:0] projection_source_count;     //! per projection: source count
     logic [PROJECTION_COUNT-1:0][31:0] projection_weight_base;      //! per projection: weight base index
@@ -171,7 +173,7 @@ module snn_neuron_core import snn_pkg::*; #(
 
     snn_synapse_accumulator #(
         .PROJECTION_COUNT(PROJECTION_COUNT), .NEURON_INDEX_WIDTH(NEURON_INDEX_WIDTH),
-        .WEIGHT_INDEX_WIDTH(WEIGHT_INDEX_WIDTH), .ACCUMULATOR_WIDTH(32)
+        .WEIGHT_INDEX_WIDTH(WEIGHT_INDEX_WIDTH), .ACCUMULATOR_WIDTH(32), .WEIGHT_DEPTH(WEIGHT_DEPTH)
     ) u_synapse_accumulator (
         .i_clk                       (i_clk),
         .i_rst                       (i_rst),
@@ -185,6 +187,7 @@ module snn_neuron_core import snn_pkg::*; #(
         .i_projection_weight_base    (projection_weight_base),
         .i_projection_target_first   (projection_target_first),
         .i_projection_target_count   (projection_target_count),
+        .i_neuron_count              (neuron_count),
         .i_bank_owned                (bank_reserved),
         .o_weight_read_enable        (weight_read_enable),
         .o_weight_read_index         (weight_read_index),
@@ -199,7 +202,8 @@ module snn_neuron_core import snn_pkg::*; #(
         .o_busy                      (accumulator_busy),
         .o_fetching                  (accumulator_fetching),
         .o_processing                (accumulator_processing),
-        .o_busy_tag                  (accumulator_busy_tag)
+        .o_busy_tag                  (accumulator_busy_tag),
+        .o_config_error              (o_config_error)
     );
 
     snn_neuron_updater #(.MAX_NEURONS(MAX_NEURONS), .ACCUMULATOR_WIDTH(32), .SEND_WATCHDOG_CYCLES(SEND_WATCHDOG_CYCLES)) u_neuron_updater (
@@ -217,6 +221,7 @@ module snn_neuron_core import snn_pkg::*; #(
         .i_threshold               (threshold),
         .i_beta_q15                (beta_q15),
         .i_spike_destination       (spike_destination),
+        .i_spike_target_mask       (spike_target_mask),
         .i_output_destination      (output_destination),
         .o_parameter_read_enable   (parameter_read_enable),
         .o_parameter_read_address  (parameter_read_address),
@@ -333,6 +338,7 @@ module snn_neuron_core import snn_pkg::*; #(
             beta_q15                <= 16'd31130;
             spike_destination       <= NODE_BROADCAST;
             output_destination      <= 8'd0;
+            spike_target_mask       <= '0;
             projection_source_first <= '0;
             projection_source_count <= '0;
             projection_weight_base  <= '0;
@@ -341,7 +347,7 @@ module snn_neuron_core import snn_pkg::*; #(
         end else if (write_taken && write_region == CORE_REGION_REGISTERS) begin
             if (write_word == 21'(CORE_REG_NEURONS)) begin
                 first_neuron_id <= i_weight_write_data[31:0];
-                neuron_count    <= (i_weight_write_data[47:32] > 16'(MAX_NEURONS)) ? 16'(MAX_NEURONS) : i_weight_write_data[47:32];
+                neuron_count    <= (17'(i_weight_write_data[47:32]) > 17'(MAX_NEURONS)) ? 16'(MAX_NEURONS) : i_weight_write_data[47:32];
             end
             if (write_word == 21'(CORE_REG_LIF)) begin
                 threshold <= i_weight_write_data[31:0];
@@ -351,6 +357,7 @@ module snn_neuron_core import snn_pkg::*; #(
                 spike_destination  <= i_weight_write_data[7:0];
                 output_destination <= i_weight_write_data[15:8];
             end
+            if (write_word == 21'(CORE_REG_SPIKE_TARGETS)) spike_target_mask <= i_weight_write_data;
             for (int projection = 0; projection < PROJECTION_COUNT; projection++) begin
                 if (write_word == 21'(CORE_REG_PROJECTION + 2 * projection)) begin
                     projection_source_first[projection] <= i_weight_write_data[31:0];

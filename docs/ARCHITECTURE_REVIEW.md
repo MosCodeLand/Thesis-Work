@@ -220,9 +220,32 @@ Implements the contract above (ports carry the `i_`/`o_` prefixes).
 * **Persistent input** (`header.flags[FLAG_PERSISTENT]`): a static input
   (an image) is sent once per inference and added every timestep.
 * **Clear** (`CORE_REG_CONTROL`): membranes and accumulators to zero; it
-  discards every spike received before it, spikes sent after it are kept.
+  discards every spike received before it, spikes sent after it are kept
+  (input is frozen from the request until the sweep has run). A clear that
+  arrives during a timestep lets that timestep finish and clears right after.
   Between images the host sends clear, then the persistent input, then
   `CTRL.start`.
+* **Input never waits on output:** persistent spikes may arrive at any time;
+  only the bank being read or cleared is held back, never while the core
+  waits on `core_out`.
+* **Spike targets** (`CORE_REG_SPIKE_TARGETS`): a 64-bit node mask; the core
+  sends one unicast copy of its spike frames to each node that hosts the next
+  layer instead of broadcasting to every board (mask 0 = one frame to the
+  `CORE_REG_DESTINATIONS` dst, e.g. broadcast). The vector generator sets it
+  from the partition (3-board MNIST: hidden boards -> FPGA2 only).
+* **Config checks:** a projection whose targets exceed the neuron count or
+  whose weight rows exceed the weight memory is ignored and sets the sticky
+  `o_config_error` (no silent wrap-around).
+* **Stalls:** a beat offered on `core_out` is never withdrawn (AXI-Stream);
+  a long stall is only reported (`o_send_watchdog_pulse`), recovery is the
+  node controller's and the link watchdogs' job.
+* **Board top:** `rtl/snn_fpga_top_aup_zu3.sv` = `snn_node_top_aup_zu3` +
+  `snn_neuron_core`, the module the Vivado block design instantiates;
+  `tb_snn_system_mnist_pmod` runs MNIST on three of them over Pmod cables.
+  Yosys estimate (`scripts/synth_estimate.sh`, master): ~8 500 LUT (12 %),
+  ~5 350 FF, 140 BRAM36 (65 %, 128 of them weights), 10 DSP. BRAM is the
+  limit; the 70 % rule leaves ~11 BRAM36, so a bigger weight memory needs the
+  PS DDR (section 3).
 * Verified bit-exact against the Python golden model: one core
   (`tb_snn_neuron_core_mnist`) and MNIST split over three FPGAs
   (`tb_snn_system_mnist`).
@@ -341,9 +364,12 @@ spikes generously.
 3. Vivado block design for the master: Zynq PS + AXI DMA (MM2S → `host_in`,
    S2MM ← `host_out`) + AXI-Lite to `s_axi_cfg` / `s_axi_bar`.
 4. ~~A real LIF neuron core implementing the contract above~~ done:
-   `snn_neuron_core`, verified end-to-end on MNIST across 3 FPGAs. Next for the
-   core: integrate it into `snn_node_top_aup_zu3` (bitstream build, timing and
-   BRAM report), pack many spike IDs per frame across destinations (today hidden
-   spikes are broadcast), and the A53 loader that turns a trained model into the
-   PKT_WR images (`snn/SNNPY/make_core_vectors.py` is the reference).
+   `snn_neuron_core`, verified end-to-end on MNIST across 3 FPGAs; board top
+   `snn_fpga_top_aup_zu3` (resource estimate in section "The neuron core");
+   targeted spike frames (`CORE_REG_SPIKE_TARGETS`); A53 host library
+   `sw/snn_host` (load, clear, persistent input, run, output decode), verified
+   by replaying its recorded register/DMA traffic into the 3-FPGA simulation
+   (`tb_snn_system_mnist_host`). Next: Vivado block design (Zynq PS, AXI DMA,
+   MMCM) around `snn_fpga_top_aup_zu3`, timing closure, a Linux/UIO or
+   bare-metal snn_hal_t for the A53, then two-board bring-up.
 5. Error recovery (§4.2).

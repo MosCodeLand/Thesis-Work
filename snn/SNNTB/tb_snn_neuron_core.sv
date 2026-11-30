@@ -33,6 +33,9 @@ module tb_snn_neuron_core import snn_pkg::*;;
     logic        write_ready;                                    //! weight write ready
     logic        memory_idle;                                    //! memory idle
     logic [15:0] dropped_frames;                                 //! dropped frame count
+    logic        config_error;                                   //! core: invalid projection hit
+    bit          skip_membrane_check = 0;                        //! a clear may run right after this timestep
+    logic [63:0] model_target_mask = '0;                         //! CORE_REG_SPIKE_TARGETS (0 = broadcast)
 
     int          errors = 0;                                     //! failed checks
     int          seed = 3;                                       //! random seed
@@ -68,7 +71,7 @@ module tb_snn_neuron_core import snn_pkg::*;;
         .o_core_timestep(),
         .i_weight_write_valid(write_valid), .i_weight_write_addr(write_addr), .i_weight_write_data(write_data),
         .o_weight_write_ready(write_ready), .o_weight_memory_idle(memory_idle),
-        .o_dropped_frame_count(dropped_frames), .o_send_watchdog_pulse()
+        .o_dropped_frame_count(dropped_frames), .o_send_watchdog_pulse(), .o_config_error(config_error)
     );
 
     always #5 clk = ~clk;
@@ -85,7 +88,9 @@ module tb_snn_neuron_core import snn_pkg::*;;
                 header = out_data;
                 check(header.ptype == PKT_SPIKE || header.ptype == PKT_OUT, "unexpected frame type");
                 check(header.src == 8'd3, "wrong src");
-                check(header.dst == ((header.ptype == PKT_OUT) ? 8'd0 : 8'hFF), "wrong dst");
+                if (header.ptype == PKT_OUT)       check(header.dst == 8'd0, "PKT_OUT: wrong dst");
+                else if (model_target_mask == '0) check(header.dst == 8'hFF, "PKT_SPIKE: expected broadcast");
+                else check(header.dst < 64 && model_target_mask[header.dst[5:0]], "PKT_SPIKE: dst not in the target mask");
                 check(header.arg == tick_timestep, "frame timestep is not the current timestep");
                 check(header.len != 0 && !out_last, "empty frame / tlast on header");
                 beats_left = header.len;
@@ -165,8 +170,8 @@ module tb_snn_neuron_core import snn_pkg::*;;
     endtask
 
     //! Runs timestep t on the core and on the model, compares spikes and membranes
-    task automatic run_timestep(input int t, input string stage);
-        int cycles = 0;
+    //! Starts timestep t on the model and the core (run_timestep_end waits and compares)
+    task automatic run_timestep_begin(input int t);
         expected_spikes.delete(); expected_outputs.delete();
         // model
         for (int n = 0; n < model_neurons; n++) begin
@@ -184,19 +189,43 @@ module tb_snn_neuron_core import snn_pkg::*;;
             end
             model_bank[(t % 2) * 1024 + (n)] = 0;
         end
+        if (model_target_mask != '0) begin                         // one copy of the spike list per target node
+            int once [$];
+            once = expected_spikes;
+            expected_spikes.delete();
+            for (int node = 0; node < 64; node++)
+                if (model_target_mask[node]) foreach (once[i]) expected_spikes.push_back(once[i]);
+        end
         // core
         sent_spike_ids.delete(); sent_output_ids.delete(); sent_frames.delete();
         @(negedge clk); tick = 1; tick_timestep = t; done_seen = 0;
         @(negedge clk); tick = 0;
+    endtask
+
+    //! Waits for the end of timestep t and compares spikes and membranes with the model
+    task automatic run_timestep_end(input int t, input string stage);
+        int cycles = 0;
         while (!done_seen && cycles < 200000) begin @(posedge clk); cycles++; end
         check(done_seen, {stage, ": no o_core_tick_done"});
         check(beats_left == 0, {stage, ": tick done before the last frame ended"});
         compare_ids(0, $sformatf("%s t=%0d spikes", stage, t));
         compare_ids(1, $sformatf("%s t=%0d outputs", stage, t));
-        for (int n = 0; n < model_neurons; n++)
+        for (int n = 0; n < model_neurons && !skip_membrane_check; n++)
             check(dut.u_neuron_updater.u_membrane_ram.memory[n] == model_membrane[n],
                   $sformatf("%s t=%0d: membrane %0d = %0d, expected %0d", stage, t, n,
                             $signed(dut.u_neuron_updater.u_membrane_ram.memory[n]), model_membrane[n]));
+    endtask
+
+    task automatic run_timestep(input int t, input string stage);
+        run_timestep_begin(t);
+        run_timestep_end(t, stage);
+    endtask
+
+    //! Zeroes the model state (what a clear does to the core)
+    task automatic clear_model();
+        for (int n = 0; n < 1024; n++) begin
+            model_bank[n] = 0; model_bank[1024 + n] = 0; model_persistent[n] = 0; model_membrane[n] = 0;
+        end
     endtask
 
     task automatic clear_core();
@@ -291,6 +320,57 @@ module tb_snn_neuron_core import snn_pkg::*;;
             model_bank[(0) * 1024 + (n)] = 0; model_bank[(1) * 1024 + (n)] = 0; model_persistent[n] = 0; model_membrane[n] = 0;
         end
         run_timestep(16, "STAGE 8");
+
+        $display("STAGE 9: clear + new persistent spikes while the core is stalled sending: the timestep finishes,");
+        $display("         the clear runs after it and the new spikes survive the clear");
+        ready_percent = 0;
+        run_timestep_begin(17);
+        wait (dut.u_neuron_updater.update_state == dut.u_neuron_updater.UPDATE_SEND_HEADER);
+        repeat (20) @(posedge clk);
+        write_word(core_address(CORE_REGION_REGISTERS, CORE_REG_CONTROL), 64'd1);
+        clear_model();
+        source_list[0] = 100; source_list[1] = 101; source_count = 2; send_spikes(0, 1, 0);
+        repeat (50) @(posedge clk);
+        check(dut.u_synapse_accumulator.accumulate_state != dut.u_synapse_accumulator.ACCUMULATE_SYNAPSES,
+              "STAGE 9: spikes after the clear were accumulated before the clear swept");
+        ready_percent = 70;
+        skip_membrane_check = 1;
+        run_timestep_end(17, "STAGE 9");
+        skip_membrane_check = 0;
+        @(posedge clk); while (!memory_idle) @(posedge clk);
+        run_timestep(18, "STAGE 9");
+
+        $display("STAGE 10: a persistent frame arriving while the core is stalled sending is accumulated (input never blocked)");
+        ready_percent = 0;
+        run_timestep_begin(19);
+        wait (dut.u_neuron_updater.update_state == dut.u_neuron_updater.UPDATE_SEND_HEADER);
+        source_list[0] = 102; source_count = 1; send_spikes(0, 1, 0);
+        source_list[0] = 100; source_count = 1; send_spikes(19, 0, 0);
+        repeat (100) @(posedge clk);
+        check(dut.input_pending == 3'b000 && !dut.accumulator_busy,
+              "STAGE 10: input still pending while the core waits on core_out");
+        ready_percent = 70;
+        run_timestep_end(19, "STAGE 10");
+        run_timestep(20, "STAGE 10");
+
+        $display("STAGE 11: a projection that does not fit is ignored and reported");
+        check(!config_error, "STAGE 11: o_config_error set before any bad projection");
+        write_word(core_address(CORE_REGION_REGISTERS, CORE_REG_PROJECTION + 4), {32'd1, 32'd200});
+        write_word(core_address(CORE_REGION_REGISTERS, CORE_REG_PROJECTION + 5), {16'd20, 16'd590, 32'd8});  // 590 + 20 > 600
+        source_list[0] = 200; source_count = 1; send_spikes(20, 0, 0);
+        run_timestep(21, "STAGE 11");
+        check(config_error, "STAGE 11: o_config_error not set by a projection past the neuron count");
+
+        $display("STAGE 12: spike target mask: one unicast copy of the spike frames per target node (5 and 9)");
+        model_target_mask = (64'd1 << 5) | (64'd1 << 9);
+        write_word(core_address(CORE_REGION_REGISTERS, CORE_REG_SPIKE_TARGETS), model_target_mask);
+        run_timestep(22, "STAGE 12");
+        check(sent_frames.size() == 5 && sent_frames[0] == 255 && sent_frames[1] == 40 && sent_frames[2] == 255 &&
+              sent_frames[3] == 40 && sent_frames[4] == 5,
+              $sformatf("STAGE 12: %0d frames, expected 255+40 beats to node 5, 255+40 to node 9, 5 outputs", sent_frames.size()));
+        model_target_mask = '0;
+        write_word(core_address(CORE_REGION_REGISTERS, CORE_REG_SPIKE_TARGETS), 64'd0);
+        run_timestep(23, "STAGE 12");
 
         if (errors == 0) $display("TEST PASSED");
         else             $display("TEST FAILED: %0d errors", errors);

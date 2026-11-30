@@ -40,27 +40,6 @@
 // ---------------------------------------------------------------------------
 `timescale 1ns/1ps
 
-`ifdef PMOD_LINK
-// ======================= 2x6 Pmod cable (pin n <-> pin n) =======================
-module pmod_cable #(parameter real D0 = 0.3) (
-    input  logic       i_ok,
-    input  logic [7:0] i_xo, xoe_i, yo_i, yoe_i,
-    output logic [7:0] o_xi, yi_o,
-    output logic       o_contention
-);
-    logic [7:0] x2y, y2x;
-    genvar i;
-    generate
-        for (i = 0; i < 8; i++) begin : w
-            assign #(D0 + 0.15 * i) x2y[i] = (xoe_i[i] & i_ok) ? i_xo[i] : 1'b0;
-            assign #(D0 + 0.15 * i) y2x[i] = (yoe_i[i] & i_ok) ? yo_i[i] : 1'b0;
-            assign o_xi[i] = xoe_i[i] ? i_xo[i] : y2x[i];     // pull-downs when nobody drives
-            assign yi_o[i] = yoe_i[i] ? yo_i[i] : x2y[i];
-        end
-    endgenerate
-    assign o_contention = i_ok & |(xoe_i & yoe_i);
-endmodule
-`endif
 
 // ======================= model neuron core =======================
 module tb_core import snn_pkg::*; #(
@@ -249,16 +228,16 @@ module tb_snn_system import snn_pkg::*;;
     logic [4:0] cable_up = 5'b00000;
     logic [4:0] cont;
     int         contention = 0;
-    pmod_cable #(.D0(0.3)) cab0 (.i_ok(cable_up[0]), .i_xo(po[3]), .xoe_i(poe[3]), .yo_i(po[0]), .yoe_i(poe[0]),
-                                 .o_xi(pi[3]), .yi_o(pi[0]), .o_contention(cont[0]));      // FPGA1.B <-> FPGA0.A (side A)
-    pmod_cable #(.D0(0.5)) cab1 (.i_ok(cable_up[1]), .i_xo(po[1]), .xoe_i(poe[1]), .yo_i(po[4]), .yoe_i(poe[4]),
-                                 .o_xi(pi[1]), .yi_o(pi[4]), .o_contention(cont[1]));      // FPGA0.B <-> FPGA2.A (side B)
-    pmod_cable #(.D0(0.4)) cab2 (.i_ok(cable_up[2]), .i_xo(po[7]), .xoe_i(poe[7]), .yo_i(po[2]), .yoe_i(poe[2]),
-                                 .o_xi(pi[7]), .yi_o(pi[2]), .o_contention(cont[2]));      // FPGA3.B <-> FPGA1.A
-    pmod_cable #(.D0(0.2)) cab3 (.i_ok(cable_up[3]), .i_xo(po[5]), .xoe_i(poe[5]), .yo_i(po[9]), .yoe_i(poe[9]),
-                                 .o_xi(pi[5]), .yi_o(pi[9]), .o_contention(cont[3]));      // FPGA2.B <-> FPGA4.B (reversed)
-    pmod_cable #(.D0(0.6)) cab4 (.i_ok(cable_up[4]), .i_xo(po[11]), .xoe_i(poe[11]), .yo_i(po[6]), .yoe_i(poe[6]),
-                                 .o_xi(pi[11]), .yi_o(pi[6]), .o_contention(cont[4]));     // FPGA5.B <-> FPGA3.A
+    pmod_cable_model #(.D0(0.3)) cab0 (.i_ok(cable_up[0]), .i_xo(po[3]), .i_xoe(poe[3]), .i_yo(po[0]), .i_yoe(poe[0]),
+                                 .o_xi(pi[3]), .o_yi(pi[0]), .o_contention(cont[0]));      // FPGA1.B <-> FPGA0.A (side A)
+    pmod_cable_model #(.D0(0.5)) cab1 (.i_ok(cable_up[1]), .i_xo(po[1]), .i_xoe(poe[1]), .i_yo(po[4]), .i_yoe(poe[4]),
+                                 .o_xi(pi[1]), .o_yi(pi[4]), .o_contention(cont[1]));      // FPGA0.B <-> FPGA2.A (side B)
+    pmod_cable_model #(.D0(0.4)) cab2 (.i_ok(cable_up[2]), .i_xo(po[7]), .i_xoe(poe[7]), .i_yo(po[2]), .i_yoe(poe[2]),
+                                 .o_xi(pi[7]), .o_yi(pi[2]), .o_contention(cont[2]));      // FPGA3.B <-> FPGA1.A
+    pmod_cable_model #(.D0(0.2)) cab3 (.i_ok(cable_up[3]), .i_xo(po[5]), .i_xoe(poe[5]), .i_yo(po[9]), .i_yoe(poe[9]),
+                                 .o_xi(pi[5]), .o_yi(pi[9]), .o_contention(cont[3]));      // FPGA2.B <-> FPGA4.B (reversed)
+    pmod_cable_model #(.D0(0.6)) cab4 (.i_ok(cable_up[4]), .i_xo(po[11]), .i_xoe(poe[11]), .i_yo(po[6]), .i_yoe(poe[6]),
+                                 .o_xi(pi[11]), .o_yi(pi[6]), .o_contention(cont[4]));     // FPGA5.B <-> FPGA3.A
     assign pi[8]  = poe[8]  & po[8];        // unplugged Pmods (FPGA4.A, FPGA5.A): pull-downs
     assign pi[10] = poe[10] & po[10];
     always @(posedge lclk[0]) if (|cont) contention++;

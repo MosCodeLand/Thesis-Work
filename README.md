@@ -258,6 +258,22 @@ cd snn/SNNPY && python make_core_vectors.py      # MNIST vectors + golden result
 python make_core_vectors.py --partition three --output-dir ../SNNTB/mnist_vectors_three
 ```
 
+Resource estimate without Vivado (Yosys `synth_xilinx`, UltraScale+):
+
+```bash
+./scripts/synth_estimate.sh 1    # master board top (snn_fpga_top_aup_zu3), 0 = daughter
+```
+
+| XCZU3EG | Master | Daughter | Device |
+|---|---|---|---|
+| LUT | ~8 500 (12 %) | ~7 600 | 70 560 |
+| FF | ~5 350 (4 %) | ~4 450 | 141 120 |
+| BRAM36 | 140 (65 %) | 140 | 216 |
+| DSP48E2 | 10 | 10 | 360 |
+
+128 of the BRAM36 are the core's weight memory (262 144 weights); size it with
+`WEIGHT_DEPTH`. Timing still needs Vivado.
+
 Each test prints `TEST PASSED` / `TEST FAILED`. Logs go to
 `$TEMP/snn_sim/` (Icarus) and `$TEMP/snn_vl/` (Verilator). Windows Smart App
 Control may refuse to run freshly compiled Verilator models; the script then
@@ -269,8 +285,10 @@ reports `BLOCKED` (not a test result).
 | `tb_snn_system_pmod` | Six AUP-ZU3 boards on Pmod cables, master in the middle (one cable reversed, fixed by a role switch): two-sided enumeration, weight load barrier, runs, hung core, cable pulled mid-run, recovery |
 | `tb_snn_system` | Same six-board scenario on the Aurora link model |
 | `tb_snn_system_mnist` | MNIST split over 3 boards with real `snn_neuron_core`s (hidden layer on FPGA0 + FPGA1, outputs on FPGA2): load, clear, persistent image input, 25-timestep runs; every class count equals the Python golden model |
+| `tb_snn_system_mnist_pmod` | The same on three complete board tops (`snn_fpga_top_aup_zu3`: node + core) over the Pmod PHY and cable model |
+| `tb_snn_system_mnist_host` | The same 3-FPGA run driven by the real A53 host code: `sw/snn_host` records its register / DMA traffic (`sw/snn_host/sim/record.sh`), the testbench replays it |
 | `tb_snn_neuron_core_mnist` | Whole MNIST network on one core, 20 images, bit-exact against the golden model, random back-pressure |
-| `tb_snn_neuron_core` | Core corner cases: accumulator forwarding, aborted / foreign frames, persistent input, clear semantics, tick during a clear, 510-spike frame split, self-healing |
+| `tb_snn_neuron_core` | Core corner cases: accumulator forwarding, aborted / foreign frames, persistent input, clear semantics (also while stalled mid-send), tick during a clear, input accepted while output is stalled, 510-spike frame split, invalid projection, self-healing |
 | `tb_snn_mnist_top_golden` | Single-FPGA reference design with the trained weights, bit-exact |
 | `tb_snn_lif_*`, `tb_snn_mnist_top` | Reference engine blocks: LIF arithmetic, dense layer, network controller and watchdog |
 | others | One per block: `tb_snn_progress_watchdog`, `tb_snn_dual_clock_fifo`, `tb_snn_unsigned_divider`, `tb_snn_node_config_regs`, `tb_snn_waterfall_allocator`, `tb_snn_link_bridge`, `tb_snn_chain_router`, `tb_snn_node_controller`, `tb_snn_barrier_master` |
@@ -283,7 +301,8 @@ reports `BLOCKED` (not a test result).
 rtl/
   snn_pkg.sv                  packet format, opcodes, shared types
   snn_node_top.sv             one FPGA, Aurora interface (any board)
-  snn_node_top_aup_zu3.sv     one FPGA on the AUP-ZU3 (node top + 2 Pmod PHYs)
+  snn_fpga_top_aup_zu3.sv     complete AUP-ZU3 PL design: snn_node_top_aup_zu3 + snn_neuron_core (block-design module)
+  snn_node_top_aup_zu3.sv     one FPGA on the AUP-ZU3 (node top + 2 Pmod PHYs), core ports external
   snn_pmod_link_phy.sv        Aurora 64B/66B over pins (3 data + clock)
   snn_pmod_pin_interface.sv   Pmod row roles, forwarded clock, drive guard
   snn_link_bridge.sv          link bridge: clock crossing, credits, recovery
@@ -305,11 +324,16 @@ snn/
   SNNPY/                      training, fixed-point export, golden model / vector generator
   SNNWEIGHTS/                 trained Q8 weights (layer1/2 weight + bias)
   mnist_lif_snn.pt            trained PyTorch model
-  data/                       MNIST (downloaded by torchvision)
+  (MNIST is NOT in the repo: ~/snn_data or $SNN_DATA_DIR, see SNNPY/data_location.py; torchvision downloads it)
+sw/snn_host/                A53 host library (C): barrier, node loading, clear, persistent input, run,
+                              PKT_OUT decoding; hardware access through snn_hal_t
+  sim/snn_host_record.c       PC build with a recording HAL (feeds tb_snn_system_mnist_host)
 constraints/
   aup_zu3_pmod.xdc        AUP-ZU3 Pmod pins, switches, LEDs, link clocks
 scripts/
   gen_aurora_ip.tcl       Aurora IP for boards with transceivers
+  synth_estimate.sh       Yosys resource estimate of the board top (+ xilinx_primitive_blackboxes.sv)
+  port_suffix_rename.py, port_prefix_convert.py   port direction naming tools
 sim/                      testbenches (tb_<module>.sv), aurora_channel_model.sv, run_all.sh, run_verilator.sh
 docs/
   ARCHITECTURE_REVIEW.md  design, decisions, open issues
