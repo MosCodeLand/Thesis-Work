@@ -134,6 +134,36 @@ int snn_infer_static(const snn_hal_t *hal, unsigned nodes, const uint32_t *input
     return snn_run(hal, max_polls);
 }
 
+void snn_recover(const snn_hal_t *hal)
+{
+    hal->reg_write(hal->context, SNN_BAR_CTRL, 0x4);                 /* abort whatever is left */
+    hal->reg_write(hal->context, SNN_BAR_STATUS, SNN_STATUS_ERRORS);  /* W1C every error */
+}
+
+int snn_infer_static_retry(const snn_hal_t *hal, unsigned nodes, const uint32_t *input_ids, size_t input_count,
+                           unsigned max_polls, unsigned max_attempts, unsigned *attempts)
+{
+    int result = SNN_ERR_ARGUMENT;
+    unsigned attempt = 0;
+    while (attempt < max_attempts) {
+        attempt++;
+        result = snn_infer_static(hal, nodes, input_ids, input_count, max_polls);
+        if (result == SNN_OK || result == SNN_ERR_IO)
+            break;
+        if (result == SNN_ERR_HARDWARE) {
+            uint32_t status = hal->reg_read(hal->context, SNN_BAR_STATUS);
+            if (!(status & (SNN_STATUS_FRAME_LOSS | SNN_STATUS_TIMEOUT)))
+                break;                                   /* not transient (node failure, bad load, ...) */
+        }
+        snn_recover(hal);                                /* lost frame or timeout: run the image again */
+        if (hal->discard_output)
+            hal->discard_output(hal->context);
+    }
+    if (attempts)
+        *attempts = attempt;
+    return result;
+}
+
 /* ---------------- results ---------------- */
 size_t snn_count_output_spikes(const uint64_t *beats, size_t count, uint32_t first_id, uint32_t *counts,
                                size_t count_size)

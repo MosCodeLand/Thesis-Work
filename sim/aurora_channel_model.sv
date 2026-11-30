@@ -8,6 +8,10 @@
 //!   * channel_up low flushes everything in flight
 //! It does not model the GT/PCS. For hardware-accurate simulation, use the
 //! real IP in near-end PMA loopback.
+//! Test hook: set drop_spike_frames (hierarchically) to N and the next N
+//! PKT_SPIKE frames vanish whole, header to tlast, with no error marker (what a
+//! link re-initialisation can do to a frame in flight); dropped_spike_frames
+//! counts them. Their credits are never returned (a few beats: harmless).
 module aurora_channel_model #(
     parameter int LATENCY_CYCLES = 24,             //! user_clk cycles from tx to rx
     parameter int RANDOM_SEED    = 7               //! seed for the tx_tready pattern
@@ -29,6 +33,10 @@ module aurora_channel_model #(
     logic        pipeline_last  [LATENCY_CYCLES];  //! in-flight last flags
     logic        pipeline_valid [LATENCY_CYCLES];  //! in-flight valid flags
     integer      random_state;                     //! $random state for tx_tready
+    int          drop_spike_frames   = 0;          //! test hook: whole PKT_SPIKE frames still to swallow
+    int          dropped_spike_frames = 0;         //! frames swallowed so far
+    bit          in_frame            = 0;          //! the next accepted beat is not a header
+    bit          dropping            = 0;          //! the frame being accepted is swallowed
 
     initial begin
         random_state = RANDOM_SEED;
@@ -54,7 +62,18 @@ module aurora_channel_model #(
         pipeline_data[0]  <= i_tx_tdata;
         pipeline_keep[0]  <= i_tx_tkeep;
         pipeline_last[0]  <= i_tx_tlast;
-        pipeline_valid[0] <= i_tx_tvalid & o_tx_tready & i_channel_up;
+        if (i_tx_tvalid && o_tx_tready && i_channel_up) begin
+            if (!in_frame && i_tx_tdata[63:60] == 4'h1 && drop_spike_frames > 0) begin   // PKT_SPIKE header
+                dropping = 1;
+                drop_spike_frames--;
+                dropped_spike_frames++;
+            end
+            pipeline_valid[0] <= !dropping;
+            in_frame = !i_tx_tlast;
+            if (i_tx_tlast) dropping = 0;
+        end else begin
+            pipeline_valid[0] <= 1'b0;
+        end
         o_tx_tready         <= i_channel_up && (({$random(random_state)} % 16) != 0);
     end
 endmodule

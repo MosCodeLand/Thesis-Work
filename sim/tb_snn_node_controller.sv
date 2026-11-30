@@ -63,6 +63,8 @@ module node_controller_test_harness import snn_pkg::*; #(
     logic        barrier_event_valid, barrier_event_error;
     logic [7:0]  barrier_event_opcode, barrier_event_source_node;
     logic [31:0] barrier_event_job_id, barrier_event_value;
+    logic [63:0] barrier_event_frame_counts;
+    logic        host_out_frame_pulse;
     logic [15:0] rx_drop_count, tick_overrun_count;
     logic [4:0]  watchdog_events;
 
@@ -94,6 +96,7 @@ module node_controller_test_harness import snn_pkg::*; #(
         .i_barrier_tick_valid(barrier_tick_valid), .o_barrier_tick_ready(barrier_tick_ready), .i_barrier_tick_job_id(barrier_tick_job_id), .i_barrier_tick_timestep(barrier_tick_timestep),
         .o_barrier_event_valid(barrier_event_valid), .o_barrier_event_opcode(barrier_event_opcode), .o_barrier_event_source_node(barrier_event_source_node), .o_barrier_event_error(barrier_event_error),
         .o_barrier_event_job_id(barrier_event_job_id), .o_barrier_event_value(barrier_event_value),
+        .o_barrier_event_frame_counts(barrier_event_frame_counts), .o_host_out_frame_pulse(host_out_frame_pulse),
         .o_rx_drop_count(rx_drop_count), .o_tick_overrun_count(tick_overrun_count), .o_watchdog_events(watchdog_events));
 
     // ---------------- random ready on every output (with fault overrides) ----------------
@@ -111,12 +114,13 @@ module node_controller_test_harness import snn_pkg::*; #(
     logic [63:0] cid [256];  logic cil [256], ciu [256];  int ci_n = 0;
     logic [63:0] hod [256];  int ho_n = 0;
     logic [63:0] wra [256], wrd [256];                    int wr_n = 0;
-    int          tick_n = 0, enumeration_write_count = 0, job_write_count = 0, ev_n = 0;
+    int          tick_n = 0, enumeration_write_count = 0, job_write_count = 0, ev_n = 0, host_out_frames = 0;
     int          watchdog_event_count [5];
     logic [31:0] last_tick_t;
     logic [7:0]  ev_op [32], ev_src [32];
     logic        ev_err [32];
     logic [31:0] ev_job [32], ev_val [32];
+    logic [63:0] ev_counts [32];
     initial for (int k = 0; k < 5; k++) watchdog_event_count[k] = 0;
 
     always @(posedge clk) begin
@@ -130,8 +134,10 @@ module node_controller_test_harness import snn_pkg::*; #(
         for (int k = 0; k < 5; k++) if (watchdog_events[k]) watchdog_event_count[k]++;
         if (barrier_event_valid) begin
             ev_op[ev_n] = barrier_event_opcode; ev_src[ev_n] = barrier_event_source_node; ev_err[ev_n] = barrier_event_error;
-            ev_job[ev_n] = barrier_event_job_id; ev_val[ev_n] = barrier_event_value; ev_n++;
+            ev_job[ev_n] = barrier_event_job_id; ev_val[ev_n] = barrier_event_value;
+            ev_counts[ev_n] = barrier_event_frame_counts; ev_n++;
         end
+        if (host_out_frame_pulse) host_out_frames++;
     end
 
     // ---------------- helpers ----------------
@@ -253,7 +259,7 @@ module node_controller_test_harness import snn_pkg::*; #(
             chk(k >= 0 && th.dst == 0 && !th.arg[CTRL_ERR_BIT] && txd[k+1] == {32'd5, 32'd0},
                 "LOAD_ACK(job 5, no error) once memory is idle");
 
-            fb[0] = mk_hdr(PKT_SPIKE, 8'd7, 8'd3, 8'd2, 32'd0); fb[1] = 64'hAAAA; fb[2] = 64'hBBBB;
+            fb[0] = mk_hdr(PKT_SPIKE, 8'd7, 8'd3, 8'd2, 32'd0) | (64'd1 << (56 + FLAG_COUNTED)); fb[1] = 64'hAAAA; fb[2] = 64'hBBBB;
             send(PORT_B, 3); idle(20);
             chk(ci_n == 3 && cid[2] == 64'hBBBB && cil[2] && !ciu[2], "SPIKE frame passed to the core whole");
 
@@ -270,9 +276,13 @@ module node_controller_test_harness import snn_pkg::*; #(
                     core_beat((b == 0) ? mk_hdr(PKT_SPIKE, 8'd2, 8'd7, 8'd2, f) : {32'hC0DE, 16'(f), 16'(b)}, b == 2);
             pulse_done(); idle(30);
             th = txd[n0 + 6];
-            chk(tx_n == n0 + 8 && txd[n0][63:60] == PKT_SPIKE && txd[n0 + 3][63:60] == PKT_SPIKE &&
-                th.arg[31:24] == OP_DONE && !th.arg[CTRL_ERR_BIT] && txd[n0 + 7] == {32'd5, 32'd11},
+            chk(tx_n == n0 + 9 && txd[n0][63:60] == PKT_SPIKE && txd[n0 + 3][63:60] == PKT_SPIKE &&
+                th.arg[31:24] == OP_DONE && !th.arg[CTRL_ERR_BIT] && th.len == 8'd2 && txd[n0 + 7] == {32'd5, 32'd11},
                 "core spikes leave BEFORE DONE(job 5, t=11)");
+            chk(txd[n0][56 + FLAG_COUNTED] && txd[n0 + 3][56 + FLAG_COUNTED] && txd[n0 + 1] == {32'hC0DE, 16'd0, 16'd1},
+                "core spike headers leave marked FLAG_COUNTED, payload untouched");
+            chk(txd[n0 + 8] == {16'd0, 16'd0, 16'd2, 16'd1},
+                $sformatf("DONE frame counts: 2 unicast sent, 1 counted frame received before the TICK (got %h)", txd[n0 + 8]));
             chk(!mid_timestep, "mid_timestep cleared after DONE");
 
             fb[0] = mk_hdr(PKT_RDREQ, 8'd7, 8'd0, 8'd1, 0); fb[1] = 0;
@@ -287,7 +297,7 @@ module node_controller_test_harness import snn_pkg::*; #(
             idle(3);
             chk(tick_overrun_count == 1, "second TICK before DONE counted as overrun");
             pulse_done(); idle(20);
-            k = find_op(n0 + 8, OP_DONE);
+            k = find_op(n0 + 9, OP_DONE);
             chk(k >= 0 && txd[k + 1] == {32'd5, 32'd13}, "DONE reports the latest timestep (13)");
 
             // ==================== faults ====================
@@ -446,8 +456,13 @@ module node_controller_test_harness import snn_pkg::*; #(
             fb[0] = mk_ctrl(OP_DONE, 1'b0, 8'd0, 8'd3, 8'd1, 24'd1); fb[1] = {32'd7, 32'd3};   // error flag set
             send(PORT_B, 2); idle(5);
             chk(ev_n == 2 && ev_op[0] == OP_LOAD_ACK && ev_src[0] == 2 && !ev_err[0] &&
-                ev_op[1] == OP_DONE && ev_src[1] == 3 && ev_val[1] == 3 && ev_err[1],
+                ev_op[1] == OP_DONE && ev_src[1] == 3 && ev_val[1] == 3 && ev_err[1] && ev_counts[1] == 0,
                 "LOAD_ACK and DONE(+error flag) delivered to the barrier");
+            fb[0] = mk_ctrl(OP_DONE, 1'b0, 8'd0, 8'd4, 8'd2, 24'd0); fb[1] = {32'd7, 32'd4};
+            fb[2] = {16'd4, 16'd3, 16'd2, 16'd1};
+            send(PORT_A, 3); idle(5);
+            chk(ev_n == 3 && ev_op[2] == OP_DONE && ev_src[2] == 4 && ev_counts[2] == {16'd4, 16'd3, 16'd2, 16'd1},
+                "DONE frame counts (payload beat 2) delivered to the barrier");
 
             // ---- TICK broadcast from the barrier ----
             n0 = tx_n;
@@ -473,6 +488,26 @@ module node_controller_test_harness import snn_pkg::*; #(
             fb[0] = mk_hdr(PKT_OUT, 8'd0, 8'd3, 8'd1, 32'd0); fb[1] = 64'h0123;
             send(PORT_B, 2); idle(20);
             chk(ho_n == 2 && hod[1] == 64'h0123, "PKT_OUT frame delivered to the host stream");
+            chk(host_out_frames == 0, "an uncounted PKT_OUT frame does not pulse host_out_frame_pulse");
+            fb[0] = mk_hdr(PKT_OUT, 8'd0, 8'd3, 8'd1, 32'd0) | (64'd1 << (56 + FLAG_COUNTED)); fb[1] = 64'h0456;
+            send(PORT_B, 2); idle(20);
+            chk(ho_n == 4 && host_out_frames == 1, "a counted PKT_OUT frame delivered to the host pulses host_out_frame_pulse");
+            fb[0] = mk_hdr(PKT_OUT, 8'd0, 8'd3, 8'd1, 32'd0) | (64'd1 << (56 + FLAG_COUNTED)); fb[1] = 64'h0789; fu[1] = 1;
+            send(PORT_B, 2); idle(20);
+            fu[1] = 0;
+            chk(host_out_frames == 1, "an aborted (tuser) PKT_OUT frame is not counted as delivered");
+            // host DMA spike frame: FLAG_COUNTED is cleared on the way out
+            n0 = tx_n;
+            for (int b = 0; b < 2; b++) begin
+                @(posedge clk); #1;
+                host_in_tdata = (b == 0) ? (mk_hdr(PKT_SPIKE, 8'd2, 8'd0, 8'd1, 0) | (64'd1 << (56 + FLAG_COUNTED))) : 64'h8000_0001;
+                host_in_tlast = (b == 1); host_in_tvalid = 1;
+                @(posedge clk); while (!host_in_tready) @(posedge clk);
+                #1 host_in_tvalid = 0;
+            end
+            idle(20);
+            chk(tx_n == n0 + 2 && txd[n0][63:60] == PKT_SPIKE && !txd[n0][56 + FLAG_COUNTED] && txd[n0 + 1] == 64'h8000_0001,
+                "host DMA spike frame leaves with FLAG_COUNTED cleared (host input is never counted)");
 
             // ---- illegal enumeration state ----
             n0 = tx_n;

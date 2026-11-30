@@ -74,6 +74,16 @@
 //! the core raises only AFTER the tlast handshake of its last frame for t.
 //! Core spikes pass straight through to the router, so DONE(t) always
 //! follows every spike of t.
+//! Lost-frame check (counted frames, see snn_pkg FLAG_COUNTED / DONE_COUNT_*):
+//! the TX merge sets FLAG_COUNTED on the header of every PKT_SPIKE / PKT_OUT
+//! frame the core sends (and clears it on host DMA frames). Each node counts the
+//! counted frames it STARTS sending in a timestep (unicast / broadcast spikes,
+//! outputs) and the counted spike frames delivered COMPLETE to its core between
+//! two TICKs, and reports them in DONE payload beat 2. The master compares sent
+//! with received (snn_barrier_master), so a frame lost whole on a link, or cut
+//! anywhere on the way, stops the run instead of silently changing the result.
+//! Only nodes that own a job count received spike frames. The master also reports
+//! every counted PKT_OUT frame delivered complete to the host (host_out_frame_pulse).
 //! Neuron-core contract: core_in must always eventually accept; frames ending
 //! with core_in_tuser = 1 are aborted and must be discarded.
 `timescale 1ns/1ps
@@ -168,6 +178,8 @@ module snn_node_controller import snn_pkg::*; #(
     output logic        o_barrier_event_error,                //! error flag of the message
     output logic [31:0] o_barrier_event_job_id,               //! job ID of the message
     output logic [31:0] o_barrier_event_value,                //! value (timestep for DONE)
+    output logic [63:0] o_barrier_event_frame_counts,         //! DONE: frame counts (payload beat 2, snn_pkg DONE_COUNT_*)
+    output logic        o_host_out_frame_pulse,               //! master: 1-cycle pulse, a counted PKT_OUT frame reached the host complete
 
     // status
     output logic [15:0] o_rx_drop_count,                      //! frames dropped (unknown type, stray terminator, aborted control), saturating
@@ -232,11 +244,12 @@ module snn_node_controller import snn_pkg::*; #(
     // control reply queue
     localparam int CTRL_QUEUE_DEPTH = 4;                    //! control reply queue entries
     logic [63:0] ctrl_queue_header  [CTRL_QUEUE_DEPTH];     //! queued reply headers
-    logic [63:0] ctrl_queue_payload [CTRL_QUEUE_DEPTH];     //! queued reply payloads (used when header len != 0)
+    logic [63:0] ctrl_queue_payload [CTRL_QUEUE_DEPTH];     //! queued reply payload beat 1 (used when header len >= 1)
+    logic [63:0] ctrl_queue_payload2 [CTRL_QUEUE_DEPTH];    //! queued reply payload beat 2 (used when header len == 2)
     logic [2:0]  ctrl_queue_count;                          //! entries in the queue
     logic [1:0]  ctrl_queue_write_ptr;                      //! next entry to write
     logic [1:0]  ctrl_queue_read_ptr;                       //! entry being sent
-    logic        ctrl_queue_payload_beat;                   //! 1 = the head entry's header is sent, payload next
+    logic [1:0]  ctrl_queue_beat;                           //! beat of the head entry to send: 0 = header, 1 / 2 = payload
     logic        ctrl_queue_has_space;                      //! queue can take a push
     logic        ctrl_queue_corrupt;                        //! count beyond depth (only after an upset): self-heal
     snn_hdr_t    ctrl_queue_head_header;                    //! header of the head entry
@@ -258,6 +271,7 @@ module snn_node_controller import snn_pkg::*; #(
     logic        queue_push;                                //! push into the queue this cycle
     logic [63:0] queue_push_header;                         //! header of the pushed entry
     logic [63:0] queue_push_payload;                        //! payload of the pushed entry
+    logic [63:0] queue_push_payload2;                       //! second payload beat of the pushed entry (DONE frame counts)
 
     // timestep bookkeeping
     logic        tick_error;                                //! the current timestep ended by the watchdog
@@ -266,6 +280,19 @@ module snn_node_controller import snn_pkg::*; #(
     logic        tick_start;                                //! a TICK for our job was executed this cycle
     logic        topology_change_pending;                   //! daughter: TOPO_CHANGE still to be queued
     logic        topology_change_seen;                      //! master: TOPO_CHANGE executed this cycle
+
+    // lost-frame check counters (16 bits, wrapping; DONE payload beat 2)
+    logic        tx_first_beat;                             //! the next core / host beat sent is a frame header
+    snn_hdr_t    core_out_header;                           //! core_out_tdata viewed as a header
+    logic        core_header_sent;                          //! the header of a core frame is sent this cycle
+    logic [15:0] sent_unicast_frames;                       //! unicast PKT_SPIKE frames the core started in this timestep
+    logic [15:0] sent_broadcast_frames;                     //! broadcast PKT_SPIKE frames the core started in this timestep
+    logic [15:0] sent_output_frames;                        //! PKT_OUT frames the core started in this timestep
+    logic        rx_frame_counted;                          //! the spike / output frame being delivered is a counted frame
+    logic        rx_counted_spike_done;                     //! a counted spike frame reached the core complete this cycle
+    logic [15:0] received_spike_frames;                     //! counted spike frames received since the last TICK
+    logic [15:0] reported_spike_frames;                     //! received_spike_frames captured at the last TICK (goes into DONE)
+    logic        host_out_frame_pulse_reg;                  //! output register for host_out_frame_pulse
 
     // TX merge
     logic        discard_core_frame;                        //! dropping the rest of an aborted core frame
@@ -336,6 +363,7 @@ module snn_node_controller import snn_pkg::*; #(
     logic        barrier_event_error_reg;                   //! output register for barrier_event_error
     logic [31:0] barrier_event_job_id_reg;                  //! output register for barrier_event_job_id
     logic [31:0] barrier_event_value_reg;                   //! output register for barrier_event_value
+    logic [63:0] barrier_event_frame_counts_reg;            //! output register for barrier_event_frame_counts
     logic [15:0] rx_drop_count_reg;                         //! output register for rx_drop_count
     logic [15:0] tick_overrun_count_reg;                    //! output register for tick_overrun_count
 
@@ -351,9 +379,11 @@ module snn_node_controller import snn_pkg::*; #(
     assign ctrl_queue_corrupt     = (ctrl_queue_count > $bits(ctrl_queue_count)'(CTRL_QUEUE_DEPTH));   // impossible unless upset -> heal
     assign ctrl_queue_head_header = ctrl_queue_header[ctrl_queue_read_ptr];
     assign ctrl_reply_valid       = (ctrl_queue_count != 0) && !ctrl_queue_corrupt;
-    assign ctrl_reply_data        = ctrl_queue_payload_beat ? ctrl_queue_payload[ctrl_queue_read_ptr]
-                                                            : ctrl_queue_header[ctrl_queue_read_ptr];
-    assign ctrl_reply_last        = ctrl_queue_payload_beat || (ctrl_queue_head_header.len == 8'd0);
+    assign ctrl_reply_data        = (ctrl_queue_beat == 2'd0) ? ctrl_queue_header[ctrl_queue_read_ptr]
+                                  : (ctrl_queue_beat == 2'd1) ? ctrl_queue_payload[ctrl_queue_read_ptr]
+                                                              : ctrl_queue_payload2[ctrl_queue_read_ptr];
+    // entries are built here with len 0..2; beat 2 always ends a frame
+    assign ctrl_reply_last        = ({6'd0, ctrl_queue_beat} == ctrl_queue_head_header.len) || (ctrl_queue_beat == 2'd2);
     assign ctrl_reply_beat_sent   = (tx_state == TX_CTRL_REPLY) && tx_beat_sent;
 
     // push arbitration: RX execute > DONE > TOPO_CHANGE > barrier TICK
@@ -367,6 +397,12 @@ module snn_node_controller import snn_pkg::*; #(
     // TX merge
     assign host_in_valid_master   = IS_MASTER && i_host_in_tvalid;
     assign tx_beat_sent           = o_tx_tvalid & i_tx_tready;
+
+    // lost-frame check
+    assign core_out_header        = i_core_out_tdata;
+    assign core_header_sent       = (tx_state == TX_CORE_FRAME) && tx_first_beat && tx_beat_sent;
+    assign rx_counted_spike_done  = (rx_state == RX_TO_CORE) && rx_beat_taken && i_rx_tlast && !i_rx_tuser &&
+                                    rx_frame_counted && i_cfg_job_id != 0;
 
     // RX
     assign rx_header                 = i_rx_tdata;
@@ -396,15 +432,17 @@ module snn_node_controller import snn_pkg::*; #(
     always_comb begin : queue_push_select
         queue_push         = 1'b0;
         queue_push_header  = '0;
-        queue_push_payload = '0;
+        queue_push_payload  = '0;
+        queue_push_payload2 = '0;
         if (execute_push_accepted) begin
             queue_push         = 1'b1;
             queue_push_header  = execute_push_header;
             queue_push_payload = execute_push_payload;
         end else if (done_push_accepted) begin
             queue_push         = 1'b1;
-            queue_push_header  = mk_ctrl(OP_DONE, 1'b0, 8'd0, node_id_reg, 8'd1, {23'd0, tick_error});
-            queue_push_payload = {current_job_id, current_timestep};
+            queue_push_header   = mk_ctrl(OP_DONE, 1'b0, 8'd0, node_id_reg, 8'd2, {23'd0, tick_error});
+            queue_push_payload  = {current_job_id, current_timestep};
+            queue_push_payload2 = {sent_output_frames, sent_broadcast_frames, sent_unicast_frames, reported_spike_frames};
         end else if (topology_push_accepted) begin
             queue_push         = 1'b1;
             queue_push_header  = mk_ctrl(OP_TOPO_CHANGE, 1'b0, 8'd0, node_id_reg, 8'd0, 24'd0);
@@ -656,24 +694,25 @@ module snn_node_controller import snn_pkg::*; #(
             ctrl_queue_count        <= '0;
             ctrl_queue_write_ptr    <= '0;
             ctrl_queue_read_ptr     <= '0;
-            ctrl_queue_payload_beat <= 1'b0;
+            ctrl_queue_beat         <= '0;
         end else if (ctrl_queue_corrupt) begin                                     // self-heal
             ctrl_queue_count        <= '0;
             ctrl_queue_write_ptr    <= '0;
             ctrl_queue_read_ptr     <= '0;
-            ctrl_queue_payload_beat <= 1'b0;
+            ctrl_queue_beat         <= '0;
         end else begin
             if (queue_push) begin
-                ctrl_queue_header[ctrl_queue_write_ptr]  <= queue_push_header;
-                ctrl_queue_payload[ctrl_queue_write_ptr] <= queue_push_payload;
-                ctrl_queue_write_ptr                     <= ctrl_queue_write_ptr + 1'b1;
+                ctrl_queue_header[ctrl_queue_write_ptr]   <= queue_push_header;
+                ctrl_queue_payload[ctrl_queue_write_ptr]  <= queue_push_payload;
+                ctrl_queue_payload2[ctrl_queue_write_ptr] <= queue_push_payload2;
+                ctrl_queue_write_ptr                      <= ctrl_queue_write_ptr + 1'b1;
             end
             if (ctrl_reply_beat_sent) begin
                 if (ctrl_reply_last) begin
-                    ctrl_queue_payload_beat <= 1'b0;
-                    ctrl_queue_read_ptr     <= ctrl_queue_read_ptr + 1'b1;
+                    ctrl_queue_beat     <= '0;
+                    ctrl_queue_read_ptr <= ctrl_queue_read_ptr + 1'b1;
                 end else begin
-                    ctrl_queue_payload_beat <= 1'b1;
+                    ctrl_queue_beat     <= ctrl_queue_beat + 2'd1;
                 end
             end
             ctrl_queue_count <= ctrl_queue_count + (queue_push ? 3'd1 : 3'd0)
@@ -707,6 +746,56 @@ module snn_node_controller import snn_pkg::*; #(
                 discard_host_frame <= 1'b0;
             if (tx_state == TX_CORE_FRAME && tx_watchdog_expired) discard_core_frame <= 1'b1;
             if (tx_state == TX_HOST_FRAME && tx_watchdog_expired) discard_host_frame <= 1'b1;
+        end
+    end
+
+    // ---------------- State outputs: lost-frame check, send side ----------------
+    //! Header tracking of core / host frames, and the counted frames the core started in
+    //! this timestep (cleared when DONE is queued and at every TICK); reset values in TX_RESET
+    always_ff @(posedge i_clk) begin : sent_frame_counters
+        if (tx_in_reset) begin
+            tx_first_beat         <= 1'b1;
+            sent_unicast_frames   <= '0;
+            sent_broadcast_frames <= '0;
+            sent_output_frames    <= '0;
+        end else begin
+            if (tx_state == TX_CORE_FRAME || tx_state == TX_HOST_FRAME) begin
+                if (tx_beat_sent) tx_first_beat <= o_tx_tlast;        // after a frame's last beat: header again
+            end else begin
+                tx_first_beat <= 1'b1;
+            end
+            if (done_push_accepted || tick_start) begin
+                sent_unicast_frames   <= '0;
+                sent_broadcast_frames <= '0;
+                sent_output_frames    <= '0;
+            end else if (core_header_sent) begin
+                if (core_out_header.ptype == PKT_SPIKE && core_out_header.dst == NODE_BROADCAST)
+                    sent_broadcast_frames <= sent_broadcast_frames + 16'd1;
+                else if (core_out_header.ptype == PKT_SPIKE)
+                    sent_unicast_frames   <= sent_unicast_frames + 16'd1;
+                else if (core_out_header.ptype == PKT_OUT)
+                    sent_output_frames    <= sent_output_frames + 16'd1;
+            end
+        end
+    end
+
+    // ---------------- State outputs: lost-frame check, receive side ----------------
+    //! Counted spike frames delivered complete to the core since the last TICK (only
+    //! while this node owns a job), captured for DONE at every TICK; reset values in RX_RESET
+    always_ff @(posedge i_clk) begin : received_frame_counters
+        if (rx_in_reset) begin
+            rx_frame_counted      <= 1'b0;
+            received_spike_frames <= '0;
+            reported_spike_frames <= '0;
+        end else begin
+            if (rx_state == RX_EXPECT_HEADER && i_rx_tvalid)
+                rx_frame_counted <= rx_header.flags[FLAG_COUNTED] && !rx_header.flags[FLAG_PERSISTENT];
+            if (tick_start) begin
+                reported_spike_frames <= received_spike_frames;
+                received_spike_frames <= '0;
+            end else if (rx_counted_spike_done) begin
+                received_spike_frames <= received_spike_frames + 16'd1;
+            end
         end
     end
 
@@ -939,7 +1028,12 @@ module snn_node_controller import snn_pkg::*; #(
             barrier_event_error_reg       <= 1'b0;
             barrier_event_job_id_reg      <= '0;
             barrier_event_value_reg       <= '0;
+            barrier_event_frame_counts_reg <= '0;
+            host_out_frame_pulse_reg      <= 1'b0;
         end else begin
+            // master: a counted PKT_OUT frame reached the host complete
+            host_out_frame_pulse_reg <= IS_MASTER && rx_state == RX_TO_HOST && rx_beat_taken && i_rx_tlast &&
+                                        !i_rx_tuser && rx_frame_counted;
             barrier_event_valid_reg <= 1'b0;
             if (IS_MASTER && execute_done && (ctrl_opcode == OP_LOAD_ACK || ctrl_opcode == OP_DONE)) begin
                 barrier_event_valid_reg       <= 1'b1;
@@ -948,6 +1042,7 @@ module snn_node_controller import snn_pkg::*; #(
                 barrier_event_error_reg       <= ctrl_header.arg[CTRL_ERR_BIT];
                 barrier_event_job_id_reg      <= ctrl_payload_word0[63:32];
                 barrier_event_value_reg       <= ctrl_payload_word0[31:0];
+                barrier_event_frame_counts_reg <= ctrl_payload_word1;   // 0 for LOAD_ACK and for a 1-beat DONE
             end
         end
     end
@@ -992,6 +1087,8 @@ module snn_node_controller import snn_pkg::*; #(
     assign o_barrier_event_error         = barrier_event_error_reg;
     assign o_barrier_event_job_id        = barrier_event_job_id_reg;
     assign o_barrier_event_value         = barrier_event_value_reg;
+    assign o_barrier_event_frame_counts  = barrier_event_frame_counts_reg;
+    assign o_host_out_frame_pulse        = host_out_frame_pulse_reg;
     assign o_rx_drop_count               = rx_drop_count_reg;
     assign o_tick_overrun_count          = tick_overrun_count_reg;
     // watchdog pulses are registered in the watchdogs; the queue-heal bit is a
@@ -1017,8 +1114,16 @@ module snn_node_controller import snn_pkg::*; #(
         o_tx_tvalid = 1'b0;
         case (tx_state)
             TX_CTRL_REPLY: begin o_tx_tdata = ctrl_reply_data; o_tx_tlast = ctrl_reply_last; o_tx_tvalid = ctrl_reply_valid;     end
-            TX_CORE_FRAME: begin o_tx_tdata = i_core_out_tdata;  o_tx_tlast = i_core_out_tlast;  o_tx_tvalid = i_core_out_tvalid;      end
-            TX_HOST_FRAME: begin o_tx_tdata = i_host_in_tdata;   o_tx_tlast = i_host_in_tlast;   o_tx_tvalid = host_in_valid_master; end
+            TX_CORE_FRAME: begin
+                o_tx_tdata = i_core_out_tdata;  o_tx_tlast = i_core_out_tlast;  o_tx_tvalid = i_core_out_tvalid;
+                // core spikes / outputs are counted frames (lost-frame check)
+                if (tx_first_beat && (core_out_header.ptype == PKT_SPIKE || core_out_header.ptype == PKT_OUT))
+                    o_tx_tdata[56 + FLAG_COUNTED] = 1'b1;
+            end
+            TX_HOST_FRAME: begin
+                o_tx_tdata = i_host_in_tdata;   o_tx_tlast = i_host_in_tlast;   o_tx_tvalid = host_in_valid_master;
+                if (tx_first_beat) o_tx_tdata[56 + FLAG_COUNTED] = 1'b0;   // host frames are never counted
+            end
             TX_TERMINATOR: begin o_tx_tlast = 1'b1; o_tx_tuser = 1'b1; o_tx_tvalid = 1'b1; end
             default: ;
         endcase

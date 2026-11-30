@@ -36,6 +36,10 @@
 //       timeout or node error), FPGA1 reports TOPO_CHANGE, the master
 //       re-enumerates both sides by itself (IDs change while side A is short,
 //       then come back). A53 aborts, clears, reruns: clean run.
+//   F3. (Aurora build) the cable FPGA1 -> master swallows ONE whole spike frame
+//       mid-run, leaving no error marker (what a link re-init can do) -> the
+//       lost-frame check (frame counts in DONE) stops the run with
+//       err_frame_loss, FRAME_CHECK shows one frame missing; the rerun is clean.
 //   Finally every FSM in every FPGA must be back in its idle state.
 // ---------------------------------------------------------------------------
 `timescale 1ns/1ps
@@ -572,7 +576,7 @@ module tb_snn_system import snn_pkg::*;;
         axw(CTRL, 32'h2);
         axr(STATUS, v);
         chk(v[8] && !v[2], "start refused before weights are loaded");
-        axw(STATUS, 32'h1F00);
+        axw(STATUS, 32'h3F00);
 
         expect_landed = N * 16;
         for (int n = 0; n < N; n++) host_load_node(n, 32'd5);
@@ -639,7 +643,7 @@ module tb_snn_system import snn_pkg::*;;
         strict = 0;
         repeat (3000) @(posedge sclk[0]);
         strict = 1;
-        axw(STATUS, 32'h1F00);
+        axw(STATUS, 32'h3F00);
         for (int n = 0; n < N; n++) t0[n] = ticks[n];
         er0 = core_errors();
         axw(CTRL, 32'h2);
@@ -679,7 +683,7 @@ module tb_snn_system import snn_pkg::*;;
                       node[4].`NODE_TOP.u_config_regs.watchdog_events[10:9], node[5].`NODE_TOP.u_config_regs.watchdog_events[10:9]));
 `endif
         strict = 1;
-        axw(STATUS, 32'h1F00);
+        axw(STATUS, 32'h3F00);
         axw(STEPS, 32'd6);
         for (int n = 0; n < N; n++) t0[n] = ticks[n];
         er0 = core_errors();
@@ -688,7 +692,37 @@ module tb_snn_system import snn_pkg::*;;
         chk(got && ticks[0] - t0[0] == 6 && ticks[4] - t0[4] == 6 && ticks[5] - t0[5] == 6, "rerun after F2 completes on all 6 FPGAs");
         chk(core_errors() == er0, "rerun after F2: every spike inside its timestep");
         axr(STATUS, v);
-        chk(v[12:8] == 0, "barrier clean after recovery");
+        chk(v[13:8] == 0, "barrier clean after recovery");
+
+        // ===== F3. one spike frame lost whole on a cable =====
+`ifndef PMOD_LINK
+        $display("--- F3: a spike frame lost whole ---");
+        for (int n = 0; n < N; n++) t0[n] = ticks[n];
+        axw(CTRL, 32'h2);
+        while (node[0].`NODE_TOP.g_barrier.u_barrier_master.current_timestep < 2) @(posedge sclk[0]);
+        channel_0_xy.drop_spike_frames = 1;          // FPGA1 -> master: the next spike frame vanishes
+        wait_stopped(4000);
+        axr(STATUS, v);
+        chk(channel_0_xy.dropped_spike_frames == 1, "the cable swallowed exactly one whole spike frame");
+        chk(v[13] && !v[3] && !v[2] && v[12:8] == 0,
+            $sformatf("lost frame detected: err_frame_loss, run stopped, no other error (STATUS=0x%04h)", v));
+        axr(8'h34, v);
+        chk(v[31:16] + 16'd1 == v[15:0], $sformatf("FRAME_CHECK: exactly one frame missing (expected %0d, received %0d)",
+                                                   v[15:0], v[31:16]));
+        chk(irq, "error interrupt raised to the A53");
+        repeat (3000) @(posedge sclk[0]);            // let the abandoned timestep drain
+        axw(STATUS, 32'h3F00);
+        for (int n = 0; n < N; n++) t0[n] = ticks[n];
+        er0 = core_errors();
+        axw(CTRL, 32'h2);
+        wait_status(3, 2000, got);
+        axr(STATUS, v);
+        chk(got && v[13:8] == 0 && ticks[0] - t0[0] == 6 && ticks[5] - t0[5] == 6,
+            "rerun after the lost frame completes cleanly on all 6 FPGAs");
+        chk(core_errors() == er0, "rerun after F3: every spike inside its timestep");
+`else
+        $display("--- F3 (frame lost whole) runs in the Aurora build only ---");
+`endif
 
         // ===== 5. FPGA2+3 move to job 6 =====
         host_ctrl(OP_JOB_RELEASE, 8'd2, {32'd5, 32'd0}, 0, 1);

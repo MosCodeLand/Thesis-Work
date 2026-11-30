@@ -60,7 +60,7 @@ int main(int argc, char **argv)
     unsigned nodes = argc > 4 ? (unsigned)atoi(argv[4]) : 3;
     FILE *out = fopen(argv[2], "w");
     if (!out) { perror(argv[2]); return 1; }
-    snn_hal_t hal = {out, record_write, record_read, record_frame, record_wait_status};
+    snn_hal_t hal = {out, record_write, record_read, record_frame, record_wait_status, NULL};
     char path[1024];
 
     /* ---- load the job: every node's image ---- */

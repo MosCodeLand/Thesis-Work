@@ -245,6 +245,8 @@ module snn_node_top import snn_pkg::*; #(
     logic        barrier_event_error;               //! its error flag
     logic [31:0] barrier_event_job_id;              //! its job ID
     logic [31:0] barrier_event_value;               //! its value (timestep for DONE)
+    logic [63:0] barrier_event_frame_counts;        //! its frame counts (DONE, lost-frame check)
+    logic        host_out_frame_pulse;              //! a counted PKT_OUT frame reached the host
     logic        barrier_irq;                       //! barrier interrupt (0 on daughters)
     logic        barrier_watchdog_pulse;            //! barrier watchdog expired (0 on daughters)
 
@@ -480,6 +482,8 @@ module snn_node_top import snn_pkg::*; #(
         .o_barrier_event_error         (barrier_event_error),
         .o_barrier_event_job_id        (barrier_event_job_id),
         .o_barrier_event_value         (barrier_event_value),
+        .o_barrier_event_frame_counts  (barrier_event_frame_counts),
+        .o_host_out_frame_pulse        (host_out_frame_pulse),
         .o_rx_drop_count               (),
         .o_tick_overrun_count          (),
         .o_watchdog_events             (controller_watchdog_pulses)
@@ -518,6 +522,8 @@ module snn_node_top import snn_pkg::*; #(
                 .i_event_job_id         (barrier_event_job_id),
                 .i_event_value          (barrier_event_value),
                 .i_event_error          (barrier_event_error),
+                .i_event_frame_counts   (barrier_event_frame_counts),
+                .i_host_out_frame_pulse (host_out_frame_pulse),
                 .o_irq                  (barrier_irq),
                 .o_watchdog_event_pulse (barrier_watchdog_pulse)
             );

@@ -8,7 +8,7 @@
 //!   beats 1..LEN: payload
 //!
 //!   [63:60] ptype  packet type (packet_type_e)
-//!   [59:56] flags  bit FLAG_HOP, others reserved, send 0
+//!   [59:56] flags  FLAG_HOP / FLAG_PERSISTENT / FLAG_COUNTED, bit 3 reserved (send 0)
 //!   [55:48] dst    destination node ID (NODE_BROADCAST = broadcast)
 //!   [47:40] src    source node ID
 //!   [39:32] len    payload beats after the header (0..255)
@@ -45,6 +45,12 @@ package snn_pkg;
     //! input current in EVERY timestep until the core state is cleared
     //! (CORE_REG_CONTROL). Send them while the network is stopped.
     localparam int FLAG_PERSISTENT = 1;
+
+    //! Counted-frame flag bit index in header.flags (PKT_SPIKE / PKT_OUT): set by the
+    //! sending node controller on every frame a neuron core sends, cleared on host
+    //! DMA frames. Only counted frames take part in the lost-frame check (DONE frame
+    //! counts, see OP_DONE); host-injected input is the host's own business.
+    localparam int FLAG_COUNTED = 2;
 
     // ---------------- Spike payload (PKT_SPIKE / PKT_OUT) ----------------
     //! header.arg = timestep the spikes were produced in (t). A neuron core adds
@@ -117,7 +123,7 @@ package snn_pkg;
         OP_LOAD_END    = 8'h06,  //! pay1 = {job, 0}: all weights for this node sent
         OP_LOAD_ACK    = 8'h07,  //! node -> master, pay1 = {job, 0}
         OP_TICK        = 8'h08,  //! broadcast, pay1 = {job, timestep}
-        OP_DONE        = 8'h09,  //! node -> master, pay1 = {job, timestep}
+        OP_DONE        = 8'h09,  //! node -> master, pay1 = {job, timestep}, pay2 = frame counts (DONE_COUNT_*)
         OP_TOPO_CHANGE = 8'h0A,  //! daughter -> master: a link went up/down, re-enumerate
         OP_ENUM_START  = 8'hF0   //! internal to snn_node_controller, never on the wire
     } ctrl_opcode_e;
@@ -126,11 +132,24 @@ package snn_pkg;
     //! error" (aborted weight frame, memory watchdog, core watchdog)
     localparam int CTRL_ERR_BIT = 0;
 
+    //! DONE(t) payload beat 2: counted frames (FLAG_COUNTED) of this node, 16 bits each,
+    //! wrapping. The master compares them to catch a frame lost WHOLE (e.g. inside a
+    //! link re-initialisation), which no other check can see:
+    //!   [15:0]  frames received: counted PKT_SPIKE frames delivered complete to the core
+    //!           between TICK(t-1) and TICK(t), i.e. the spikes of timestep t-1
+    //!   [31:16] unicast PKT_SPIKE frames sent in timestep t
+    //!   [47:32] broadcast PKT_SPIKE frames sent in timestep t (each reaches every node of the job)
+    //!   [63:48] PKT_OUT frames sent in timestep t
+    localparam int DONE_COUNT_RECEIVED  = 0;    //! LSB of the received-frames field
+    localparam int DONE_COUNT_UNICAST   = 16;   //! LSB of the unicast-frames field
+    localparam int DONE_COUNT_BROADCAST = 32;   //! LSB of the broadcast-frames field
+    localparam int DONE_COUNT_OUTPUT    = 48;   //! LSB of the output-frames field
+
     // ---------------- Header ----------------
     //! Frame header (beat 0 of every frame)
     typedef struct packed {
         logic [3:0]  ptype;  //! packet type, compare against packet_type_e values
-        logic [3:0]  flags;  //! bit FLAG_HOP = hop-local, others reserved (0)
+        logic [3:0]  flags;  //! bits FLAG_HOP, FLAG_PERSISTENT, FLAG_COUNTED; bit 3 reserved (0)
         logic [7:0]  dst;    //! destination node ID, NODE_BROADCAST = all
         logic [7:0]  src;    //! source node ID
         logic [7:0]  len;    //! payload beats after the header (0..255)

@@ -16,6 +16,14 @@
 //   * a node never acknowledges its load -> watchdog (TIMEOUT) in LOADING
 //   * illegal FSM encoding -> BARRIER_RESET -> idle (registers reset), flagged,
 //     next run works after software re-programs the job
+// Lost-frame check (every automatic DONE carries frame counts: node n sends
+// n+1 unicast spike frames, node 0 one broadcast, node 2 one PKT_OUT frame
+// per timestep; node 0 reports every reception):
+//   * a spike frame lost in timestep 1 -> err_frame_loss at the end of
+//     timestep 2, run stopped, FRAME_CHECK shows expected / received
+//   * a PKT_OUT frame that never reaches the host -> err_frame_loss
+//   * timestep 0's receptions (leftovers from before the run) are not checked
+//   * CTRL.frame_check_off disables the check
 // ---------------------------------------------------------------------------
 `timescale 1ns/1ps
 module tb_snn_barrier_master import snn_pkg::*;;
@@ -35,6 +43,8 @@ module tb_snn_barrier_master import snn_pkg::*;;
     logic        event_valid = 0, event_error = 0;
     logic [7:0]  event_opcode = 0, event_source_node = 0;
     logic [31:0] event_job_id = 0, event_value = 0;
+    logic [63:0] event_frame_counts = 0;
+    logic        host_out_frame_pulse = 0;
     logic        irq, watchdog_event_pulse;
 
     snn_barrier_master dut (
@@ -47,6 +57,7 @@ module tb_snn_barrier_master import snn_pkg::*;;
         .o_tick_valid(tick_valid), .i_tick_ready(tick_ready), .o_tick_job_id(tick_job_id), .o_tick_timestep(tick_timestep),
         .i_event_valid(event_valid), .i_event_opcode(event_opcode), .i_event_source_node(event_source_node),
         .i_event_job_id(event_job_id), .i_event_value(event_value), .i_event_error(event_error),
+        .i_event_frame_counts(event_frame_counts), .i_host_out_frame_pulse(host_out_frame_pulse),
         .o_irq(irq), .o_watchdog_event_pulse(watchdog_event_pulse));
 
     // ---------------- AXI-Lite master ----------------
@@ -91,11 +102,27 @@ module tb_snn_barrier_master import snn_pkg::*;;
 
     // ---------------- node events ----------------
     task automatic send_event(input logic [7:0] op, input logic [7:0] src, input logic [31:0] job, input logic [31:0] val,
-                      input logic err = 1'b0);
+                      input logic err = 1'b0, input logic [63:0] counts = 64'd0);
         @(posedge clk); #1;
         event_valid = 1; event_opcode = op; event_source_node = src; event_job_id = job; event_value = val; event_error = err;
-        @(posedge clk); #1 event_valid = 0; event_error = 0;
+        event_frame_counts = counts;
+        @(posedge clk); #1 event_valid = 0; event_error = 0; event_frame_counts = 0;
     endtask
+
+    task automatic pulse_host_out();
+        @(posedge clk); #1 host_out_frame_pulse = 1;
+        @(posedge clk); #1 host_out_frame_pulse = 0;
+    endtask
+
+    // frame counts of the automatic DONE(t) of node n (see the header):
+    // deliveries per timestep = 1 + 2 + 3 unicast + 1 broadcast x 3 nodes = 9
+    int spike_loss_t = -1;                 // node 0 reports one reception less at the end of this timestep
+    int out_loss_t   = -1;                 // node 2's PKT_OUT frame of this timestep never reaches the host
+    function automatic logic [63:0] auto_counts(input int n, input int t);
+        logic [15:0] received;
+        received = (n != 0) ? 16'd0 : (t == 0) ? 16'd5 : (t == spike_loss_t) ? 16'd8 : 16'd9;
+        return {(n == 2) ? 16'd1 : 16'd0, (n == 0) ? 16'd1 : 16'd0, 16'(n + 1), received};
+    endfunction
 
     // ---------------- tick monitor + automatic node responder ----------------
     // Records every TICK. When auto_nodes > 0, answers each TICK with DONE
@@ -136,7 +163,8 @@ module tb_snn_barrier_master import snn_pkg::*;;
                         for (int n = auto_nodes - 1; n >= 0; n--) begin
                             repeat (3 + {$random(seed)} % 10) @(posedge clk);
                             dones_sent_for[tt]++;
-                            send_event(OP_DONE, 8'(n), auto_job, tt, (n == fail_node && tt == fail_t));
+                            if (n == 2 && tt != out_loss_t) pulse_host_out();   // its PKT_OUT frame arrives first
+                            send_event(OP_DONE, 8'(n), auto_job, tt, (n == fail_node && tt == fail_t), auto_counts(n, tt));
                         end
                     end
                 join_none
@@ -284,6 +312,61 @@ module tb_snn_barrier_master import snn_pkg::*;;
         axw(CTRL, 32'h2);
         wait_status_bit(3, 20000, got);
         chk(got && ticks_seen == 4, "rerun after the failure completes (weights still loaded)");
+
+        // ---- lost-frame check ----
+        ticks_seen = 0;
+        for (int k = 0; k < 64; k++) dones_sent_for[k] = 0;
+        spike_loss_t = 2;                        // one spike frame of timestep 1 never arrived
+        axw(CTRL, 32'h2);
+        repeat (600) @(posedge clk);
+        status_is(32'h200C, 32'h2000, "spike frame lost in timestep 1 -> err_frame_loss at the end of timestep 2, run stopped");
+        axr(CUR_T, v);
+        chk(v == 2, "CUR_T shows the timestep whose check failed (2)");
+        chk(ticks_seen == 3, "no TICK after the failed check");
+        axr(8'h34, v);
+        chk(v == {16'd8, 16'd9}, $sformatf("FRAME_CHECK: 9 frames expected, 8 received (0x%08h)", v));
+        chk(irq, "error interrupt raised on a lost frame");
+        spike_loss_t = -1;
+        axw(STATUS, 32'h3F00);
+        repeat (200) @(posedge clk);
+        axw(STATUS, 32'h3F00);
+        ticks_seen = 0;
+        for (int k = 0; k < 64; k++) dones_sent_for[k] = 0;
+        axw(CTRL, 32'h2);
+        wait_status_bit(3, 20000, got);
+        chk(got && ticks_seen == 4, "rerun after the lost frame completes");
+        status_is(32'h3F00, 32'h0, "rerun: no error (timestep 0's leftover receptions are not checked)");
+        axr(8'h34, v);
+        chk(v == {16'd9, 16'd9}, "FRAME_CHECK of the clean run: 9 / 9");
+        axr(8'h38, v);
+        chk(v == {16'd4, 16'd4}, "OUT_FRAMES of the clean run: 4 sent, 4 delivered");
+
+        ticks_seen = 0;
+        for (int k = 0; k < 64; k++) dones_sent_for[k] = 0;
+        out_loss_t = 1;                          // node 2's PKT_OUT of timestep 1 is lost
+        axw(CTRL, 32'h2);
+        repeat (600) @(posedge clk);
+        status_is(32'h200C, 32'h2000, "PKT_OUT frame lost -> err_frame_loss, run stopped");
+        axr(CUR_T, v);
+        chk(v == 1, "CUR_T = 1: detected at the end of the same timestep");
+        axr(8'h38, v);
+        chk(v == {16'd1, 16'd2}, $sformatf("OUT_FRAMES: 2 sent, 1 delivered (0x%08h)", v));
+        axw(STATUS, 32'h3F00);
+        repeat (200) @(posedge clk);
+        axw(STATUS, 32'h3F00);
+
+        ticks_seen = 0;
+        for (int k = 0; k < 64; k++) dones_sent_for[k] = 0;
+        spike_loss_t = 2;
+        axw(CTRL, 32'h200);                      // frame_check_off
+        axr(CTRL, v);
+        chk(v[9] && !v[8], "CTRL.frame_check_off reads back");
+        axw(CTRL, 32'h202);
+        wait_status_bit(3, 20000, got);
+        chk(got && ticks_seen == 4, "frame_check_off: the same losses do not stop the run");
+        status_is(32'h3F00, 32'h0, "frame_check_off: no error");
+        spike_loss_t = -1; out_loss_t = -1;
+        axw(CTRL, 32'h000);
 
         // ---- a node never acknowledges its load: watchdog in LOADING ----
         auto_nodes = 0;

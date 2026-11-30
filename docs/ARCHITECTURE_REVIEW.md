@@ -149,7 +149,7 @@ Vivado does not extract them as FSMs, split them into three registers.
 | `snn_link_bridge` | TX (`TX_RESET/LINK_DOWN/IDLE/SEND_CREDIT/SEND_FRAME/FLUSH_FRAME`), RX (`RX_RESET/IDLE/IN_FRAME/WRITE_TERMINATOR`), per-domain `USER_RESET/RUN`, `SYS_RESET/RUN` | TX: nothing accepted while data/credit waiting (lost credits, stuck PHY). RX: stuck mid-frame | RX closes the frame with a terminator. Both request a **link reset** (`link_*_reset_request` → PHY), which rebuilds credits on both ends |
 | `snn_chain_router` | one per input (`ROUTER_INPUT_RESET/IDLE/FORWARD/ABORT/DISCARD`) | sender silent mid-frame | terminator (tlast+tuser) on every output, rest of the dead frame discarded; orphaned outputs auto-released |
 | `snn_node_controller` | RX, TX-merge, timestep (`TICK_*`), enumeration (`ENUMERATION_*`), each with its own `*_RESET` | RX: core/host/memory stops accepting. TX: core/host stalls mid-frame. Timestep: `core_tick_done` never comes. Enum: `ENUM_DONE` never returns | drop + owed terminator, LOAD_ACK with error flag; terminator to network; DONE with error flag; enumeration retry. Also re-enumerates on any link change / `TOPO_CHANGE` |
-| `snn_barrier_master` | `BARRIER_RESET/IDLE/LOADING/SEND_TICK/WAIT_DONE/PAUSED` | no progress for `TIMEOUT` cycles | `err_timeout`, back to idle (an illegal state resets the barrier and sets `err_unexpected`); node error flags → `err_node_fail` / `err_load_bad` with `FAIL_SRC` |
+| `snn_barrier_master` | `BARRIER_RESET/IDLE/LOADING/SEND_TICK/WAIT_DONE/PAUSED` | no progress for `TIMEOUT` cycles; `DONE` frame counts (sent vs received) | `err_timeout`, back to idle (an illegal state resets the barrier and sets `err_unexpected`); node error flags → `err_node_fail` / `err_load_bad` with `FAIL_SRC`; count mismatch → `err_frame_loss`, run stopped (§4.2) |
 | `snn_waterfall_allocator` | `ALLOC_RESET/IDLE/EVALUATE_NODE/WAIT_DIVIDER/TAKE_NEURONS/EMIT_ASSIGNMENT/RELEASE_SCAN` | divider or assignment consumer stuck | **rolls back** every claim of the job, reports `watchdog_abort` |
 | `snn_axi_lite_slave` | write (`WRITE_RESET/IDLE/GOT_ADDR/GOT_DATA/EXECUTE/RESPONSE`), read (`READ_RESET/IDLE/RESPONSE`) | none on purpose: AXI forbids dropping a response | illegal state → reset → idle |
 | `snn_unsigned_divider` | `DIVIDER_RESET/IDLE/RUN` | bounded by its counter; out-of-range counter ends the run | — |
@@ -323,10 +323,39 @@ CLOCK_DEDICATED_ROUTE FALSE, already in the XDC), and the timing report.
 ### 4.2 Lost packets stop a run instead of corrupting it — retry is software's job
 Hardware detects and reports: a lost `DONE` → barrier timeout; a lost
 `LOAD_ACK` → load timeout; an aborted weight frame → `LOAD_ACK` error flag;
-a hung core → `DONE` error flag + `FAIL_SRC`. A spike frame lost *whole*
-inside a link re-init is still not detected. Plan: spike counts in `DONE`
-so the master can compare sent vs received, and an A53 policy (abort and
-rerun the job; the system test shows this works).
+a hung core → `DONE` error flag + `FAIL_SRC`; a spike or output frame lost
+*whole* (e.g. inside a link re-init) or cut anywhere → `err_frame_loss`.
+
+**Lost-frame check (frame counts in `DONE`).**
+* The sending node controller marks every `PKT_SPIKE` / `PKT_OUT` frame its
+  core sends with header flag `FLAG_COUNTED` (bit 2) and clears it on host DMA
+  frames. Only marked frames are counted, so host-injected input never
+  confuses the check.
+* `DONE(t)` gets a second payload beat: `[15:0]` counted spike frames
+  delivered complete to the core between `TICK(t-1)` and `TICK(t)` (the
+  spikes of *t-1*; nodes without a job do not count), `[31:16]` unicast and
+  `[47:32]` broadcast spike frames sent in *t*, `[63:48]` `PKT_OUT` frames
+  sent in *t*. The counters are 16 bits and wrap; the master sums the same way.
+* When the last `DONE(t)` arrives (t ≥ 1), the barrier checks
+  Σ received(t) = Σ unicast(t-1) + Σ broadcast(t-1) × `NODES_IN_JOB`. For the
+  run so far it also checks `PKT_OUT` frames delivered to the host = sent. A
+  frame is counted as sent when its header leaves and as received only when it
+  arrives whole, so a cut frame is caught too.
+* On a mismatch it sets `STATUS.err_frame_loss` (bit 13), stops the run with
+  `CUR_T` = the failing timestep, and leaves `FRAME_CHECK` (0x34) and
+  `OUT_FRAMES` (0x38) for diagnosis. `CTRL[9]` turns the check off.
+* Not covered: spikes of the *last* timestep (no timestep uses them). Rules:
+  every node that receives spike frames must be in the job, and with
+  broadcast spikes every node that owns a job must be in this job.
+* The barrier's ordering argument ("Job flow" above) is what makes the windows exact:
+  at every node all spikes of *t-1* arrive before `TICK(t)`, and none of *t*.
+
+**Software policy** (`sw/snn_host`): `snn_infer_static_retry` aborts,
+clears the error and reruns the image (clear → input → run) after
+`err_frame_loss` or a timeout, up to N attempts. Outputs of a failed attempt
+are discarded through the HAL's `discard_output` hook. Tested end to end:
+`tb_snn_system` F3 drops one whole spike frame on a cable mid-run; the run
+stops with `err_frame_loss` and the rerun is clean.
 
 ### 4.3 Request/response deadlock risk (future remote reads)
 `snn_node_controller` handles traffic strictly in order. If remote *reads* are
@@ -372,4 +401,5 @@ spikes generously.
    (`tb_snn_system_mnist_host`). Next: Vivado block design (Zynq PS, AXI DMA,
    MMCM) around `snn_fpga_top_aup_zu3`, timing closure, a Linux/UIO or
    bare-metal snn_hal_t for the A53, then two-board bring-up.
-5. Error recovery (§4.2).
+5. ~~Error recovery (§4.2)~~ done: lost-frame check (frame counts in
+   `DONE`, `err_frame_loss`) and the A53 retry policy.

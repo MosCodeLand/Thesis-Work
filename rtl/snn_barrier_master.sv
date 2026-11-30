@@ -25,9 +25,24 @@
 //! has every DONE(t), every spike of t is already ahead of TICK(t+1) on every
 //! path.
 //!
+//! Lost-frame check: the barrier proves that no spike frame was lost whole,
+//! which nothing else can see (a frame that vanishes inside a link
+//! re-initialisation leaves no error marker behind). Every DONE(t) carries the
+//! node's counted-frame totals (snn_pkg DONE_COUNT_*): frames it sent in t, and
+//! frames its core received completely before TICK(t), i.e. the spikes of t-1.
+//! When the last DONE(t) arrives (t >= 1):
+//!   sum of received (from the DONE(t)s)
+//!     == sum of unicast + broadcast x NODES_IN_JOB (from the DONE(t-1)s)
+//! and, for the whole run so far, PKT_OUT frames delivered to the host ==
+//! PKT_OUT frames sent. A mismatch sets err_frame_loss and stops the run
+//! (software aborts and reruns). The spikes of the LAST timestep are not
+//! checked: no timestep consumes them. Requirements: every node that receives
+//! counted spike frames is in the job (nodes without a job do not count), and
+//! with broadcast spikes every node with a job belongs to this job.
+//!
 //! Register map (byte offsets)
 //!   0x00 CTRL          W   [0] arm_load [1] start [2] abort [3] continue
-//!                      RW  [8] step_mode
+//!                      RW  [8] step_mode [9] frame_check_off (1 = no lost-frame check)
 //!   0x04 JOB_ID        RW
 //!   0x08 NODES_IN_JOB  RW
 //!   0x0C NUM_TIMESTEPS RW
@@ -40,6 +55,8 @@
 //!                               flag: core watchdog) -> run stopped, see FAIL_SRC
 //!                          [12] err_load_bad  (a node's LOAD_ACK carried its
 //!                               error flag: aborted/failed weight writes) -> not loaded
+//!                          [13] err_frame_loss (lost-frame check failed: sent != received)
+//!                               -> run stopped, CUR_T = the timestep whose check failed
 //!   0x18 CUR_T         RO  timestep in progress / completed count
 //!   0x1C LOAD_ACKS     RO
 //!   0x20 DONE_COUNT    RO  DONEs received for CUR_T
@@ -48,6 +65,8 @@
 //!   0x2C LAST_SRC      RO  node ID of the last LOAD_ACK/DONE (debug)
 //!   0x30 FAIL_SRC      RO  node ID that caused err_node_fail / err_load_bad
 //!                          (latched on the first failure, held until cleared)
+//!   0x34 FRAME_CHECK   RO  last spike-frame check: [15:0] frames expected, [31:16] received
+//!   0x38 OUT_FRAMES    RO  this run: [15:0] PKT_OUT frames sent, [31:16] delivered to the host
 //!
 //! FSM (barrier_state):
 //!   BARRIER_RESET (held while rst is high; every register cleared)
@@ -96,6 +115,8 @@ module snn_barrier_master import snn_pkg::*; (
     input  logic [31:0] i_event_job_id,              //! job the frame refers to
     input  logic [31:0] i_event_value,               //! DONE: the completed timestep
     input  logic        i_event_error,               //! the frame's error flag (bad load / failed timestep)
+    input  logic [63:0] i_event_frame_counts,        //! DONE: counted-frame totals (snn_pkg DONE_COUNT_*)
+    input  logic        i_host_out_frame_pulse,      //! a counted PKT_OUT frame reached the host complete
     // to the A53 / watchdog supervisor
     output logic        o_irq,                       //! interrupt: finished / any error / paused, per IRQ_EN (registered)
     output logic        o_watchdog_event_pulse       //! 1-cycle pulse: the barrier watchdog expired
@@ -123,6 +144,8 @@ module snn_barrier_master import snn_pkg::*; (
     localparam logic [5:0] REG_IRQ_EN        = 6'h0A;  //! word index of IRQ_EN
     localparam logic [5:0] REG_LAST_SRC      = 6'h0B;  //! word index of LAST_SRC
     localparam logic [5:0] REG_FAIL_SRC      = 6'h0C;  //! word index of FAIL_SRC
+    localparam logic [5:0] REG_FRAME_CHECK   = 6'h0D;  //! word index of FRAME_CHECK
+    localparam logic [5:0] REG_OUT_FRAMES    = 6'h0E;  //! word index of OUT_FRAMES
 
     (* fsm_safe_state = "reset_state" *)
     barrier_state_e barrier_state = BARRIER_RESET; //! barrier FSM current state
@@ -144,6 +167,7 @@ module snn_barrier_master import snn_pkg::*; (
     logic [31:0]  config_timestep_count;           //! NUM_TIMESTEPS register
     logic [31:0]  config_timeout_cycles;           //! TIMEOUT register (watchdog limit, 0 = off)
     logic         config_step_mode;                //! CTRL[8] step_mode
+    logic         config_frame_check_off;          //! CTRL[9] frame_check_off
     logic [2:0]   config_irq_enable;               //! IRQ_EN: [0] finished [1] any error [2] paused
 
     // job / run parameters latched when the load is armed / the run starts
@@ -162,12 +186,27 @@ module snn_barrier_master import snn_pkg::*; (
     logic [7:0]   last_source_node;                //! LAST_SRC: node ID of the last event
     logic [7:0]   failed_source_node;              //! FAIL_SRC: node ID of the first reported failure
 
+    // lost-frame check (16-bit wrapping sums, like the counters in the nodes)
+    logic [15:0]  spike_frames_announced;          //! deliveries announced by the DONE(current_timestep)s so far
+    logic [15:0]  spike_frames_expected;           //! deliveries announced for timestep current_timestep - 1
+    logic [15:0]  spike_frames_received;           //! receptions reported by the DONE(current_timestep)s so far
+    logic [15:0]  out_frames_sent;                 //! PKT_OUT frames announced in this run
+    logic [15:0]  out_frames_delivered;            //! PKT_OUT frames delivered to the host in this run
+    logic [15:0]  checked_spike_expected;          //! FRAME_CHECK[15:0]: expected frames of the last check
+    logic [15:0]  checked_spike_received;          //! FRAME_CHECK[31:16]: received frames of the last check
+    logic [15:0]  event_deliveries;                //! deliveries the DONE event announces: unicast + broadcast x nodes
+    logic [15:0]  received_total;                  //! receptions including the DONE event
+    logic [15:0]  out_sent_total;                  //! PKT_OUT frames sent including the DONE event
+    logic [15:0]  out_delivered_total;             //! PKT_OUT frames delivered including this cycle's pulse
+    logic         frame_loss;                      //! the last DONE of a timestep arrived and the counts disagree
+
     // sticky error flags (STATUS[12:8], write 1 to clear)
     logic         error_start_early;               //! start refused: weights not loaded or not idle
     logic         error_timeout;                   //! watchdog expired
     logic         error_unexpected;                //! stray / duplicate / stale event, arm while running, illegal state
     logic         error_node_fail;                 //! a node's DONE carried its error flag
     logic         error_load_bad;                  //! a node's LOAD_ACK carried its error flag
+    logic         error_frame_loss;                //! the lost-frame check failed
 
     // decoded commands (CTRL write, byte 0)
     logic         control_write;                   //! write to CTRL byte 0 this cycle
@@ -260,7 +299,17 @@ module snn_barrier_master import snn_pkg::*; (
     assign done_failed       = no_command && barrier_state == BARRIER_WAIT_DONE && done_matches && i_event_error;
     assign done_accepted     = no_command && barrier_state == BARRIER_WAIT_DONE && done_matches && !i_event_error;
     assign timestep_complete = done_accepted && (done_count + 1 == active_node_count);
-    assign run_complete      = timestep_complete && (current_timestep + 1 == active_timestep_count);
+    assign run_complete      = timestep_complete && (current_timestep + 1 == active_timestep_count) && !frame_loss;
+
+    // lost-frame check
+    assign event_deliveries    = i_event_frame_counts[DONE_COUNT_UNICAST +: 16] +
+                                 16'(i_event_frame_counts[DONE_COUNT_BROADCAST +: 16] * active_node_count[15:0]);
+    assign received_total      = spike_frames_received + i_event_frame_counts[DONE_COUNT_RECEIVED +: 16];
+    assign out_sent_total      = out_frames_sent + i_event_frame_counts[DONE_COUNT_OUTPUT +: 16];
+    assign out_delivered_total = out_frames_delivered + (i_host_out_frame_pulse ? 16'd1 : 16'd0);
+    assign frame_loss          = timestep_complete && !config_frame_check_off &&
+                                 ((current_timestep != 0 && received_total != spike_frames_expected) ||
+                                  out_sent_total != out_delivered_total);
 
     assign illegal_state    = !(barrier_state == BARRIER_RESET ||
                                 barrier_state == BARRIER_IDLE || barrier_state == BARRIER_LOADING ||
@@ -272,7 +321,7 @@ module snn_barrier_master import snn_pkg::*; (
         (barrier_state == BARRIER_LOADING   && ((is_load_ack && !load_ack_matches) || (!is_load_ack && is_done))) ||
         (barrier_state == BARRIER_WAIT_DONE && ((is_done && !done_matches) || (!is_done && is_load_ack))));
 
-    assign first_failure = !error_load_bad && !error_node_fail;
+    assign first_failure = !error_load_bad && !error_node_fail;   // FAIL_SRC: a frame loss has no single source
 
     // ---------------- FSM: barrier ----------------
     //! Next-state logic: stay by default; reset has priority, then leaving
@@ -304,7 +353,7 @@ module snn_barrier_master import snn_pkg::*; (
                 BARRIER_SEND_TICK:
                     if (i_tick_ready) barrier_next_state = BARRIER_WAIT_DONE;
                 BARRIER_WAIT_DONE: begin
-                    if (done_failed || run_complete) barrier_next_state = BARRIER_IDLE;
+                    if (done_failed || frame_loss || run_complete) barrier_next_state = BARRIER_IDLE;
                     else if (timestep_complete && config_step_mode) barrier_next_state = BARRIER_PAUSED;
                     else if (timestep_complete)                     barrier_next_state = BARRIER_SEND_TICK;
                 end
@@ -335,10 +384,14 @@ module snn_barrier_master import snn_pkg::*; (
             config_timestep_count <= '0;
             config_timeout_cycles <= '0;
             config_step_mode      <= 1'b0;
+            config_frame_check_off <= 1'b0;
             config_irq_enable     <= '0;
         end else if (register_write_pulse) begin
             case (register_write_index)
-                REG_CTRL:          if (register_write_strobe[1]) config_step_mode <= register_write_data[8];
+                REG_CTRL: if (register_write_strobe[1]) begin
+                    config_step_mode       <= register_write_data[8];
+                    config_frame_check_off <= register_write_data[9];
+                end
                 REG_JOB_ID:        config_job_id         <= register_write_data;
                 REG_NODES_IN_JOB:  config_node_count     <= register_write_data;
                 REG_NUM_TIMESTEPS: config_timestep_count <= register_write_data;
@@ -395,7 +448,7 @@ module snn_barrier_master import snn_pkg::*; (
             if (tick_accepted)     done_count     <= '0;
             if (done_accepted)     done_count     <= done_count + 1;
             if (start_accepted)    current_timestep <= '0;
-            if (timestep_complete) current_timestep <= current_timestep + 1;
+            if (timestep_complete && !frame_loss) current_timestep <= current_timestep + 1;
             if (barrier_running)   run_cycle_count  <= run_cycle_count + 1;
             if (start_accepted)    run_cycle_count  <= '0;
         end
@@ -408,6 +461,44 @@ module snn_barrier_master import snn_pkg::*; (
         end else begin
             if (arm_accepted || tick_accepted)     node_answered <= '0;
             if (load_ack_accepted || done_accepted) node_answered[i_event_source_node] <= 1'b1;
+        end
+    end
+
+    //! Lost-frame check sums: cleared at start; at every TICK the announced deliveries
+    //! become the expectation of the next timestep; FRAME_CHECK holds the last check
+    always_ff @(posedge i_clk) begin : frame_check_counters
+        if (barrier_in_reset) begin
+            spike_frames_announced <= '0;
+            spike_frames_expected  <= '0;
+            spike_frames_received  <= '0;
+            out_frames_sent        <= '0;
+            out_frames_delivered   <= '0;
+            checked_spike_expected <= '0;
+            checked_spike_received <= '0;
+        end else begin
+            if (start_accepted) begin
+                spike_frames_announced <= '0;
+                spike_frames_expected  <= '0;
+                spike_frames_received  <= '0;
+                out_frames_sent        <= '0;
+                out_frames_delivered   <= '0;
+            end else begin
+                if (tick_accepted) begin
+                    spike_frames_expected  <= spike_frames_announced;
+                    spike_frames_announced <= '0;
+                    spike_frames_received  <= '0;
+                end
+                if (done_accepted) begin
+                    spike_frames_announced <= spike_frames_announced + event_deliveries;
+                    spike_frames_received  <= received_total;
+                    out_frames_sent        <= out_sent_total;
+                end
+                if (i_host_out_frame_pulse && barrier_running) out_frames_delivered <= out_frames_delivered + 16'd1;
+            end
+            if (timestep_complete && current_timestep != 0) begin
+                checked_spike_expected <= spike_frames_expected;
+                checked_spike_received <= received_total;
+            end
         end
     end
 
@@ -432,6 +523,7 @@ module snn_barrier_master import snn_pkg::*; (
             error_unexpected  <= illegal_state_seen;   // self-healing reset still reports the upset
             error_node_fail   <= 1'b0;
             error_load_bad    <= 1'b0;
+            error_frame_loss  <= 1'b0;
         end else begin
             if (register_write_pulse && register_write_index == REG_STATUS && register_write_strobe[1]) begin
                 if (register_write_data[8])  error_start_early <= 1'b0;
@@ -439,6 +531,7 @@ module snn_barrier_master import snn_pkg::*; (
                 if (register_write_data[10]) error_unexpected  <= 1'b0;
                 if (register_write_data[11]) error_node_fail   <= 1'b0;
                 if (register_write_data[12]) error_load_bad    <= 1'b0;
+                if (register_write_data[13]) error_frame_loss  <= 1'b0;
             end
             if (start_refused)                     error_start_early <= 1'b1;
             if (!command_abort && watchdog_expired) error_timeout     <= 1'b1;
@@ -446,6 +539,7 @@ module snn_barrier_master import snn_pkg::*; (
                                                    error_unexpected  <= 1'b1;
             if (done_failed)                       error_node_fail   <= 1'b1;
             if (load_ack_failed)                   error_load_bad    <= 1'b1;
+            if (frame_loss)                        error_frame_loss  <= 1'b1;
         end
     end
 
@@ -453,12 +547,12 @@ module snn_barrier_master import snn_pkg::*; (
     //! Read data for the AXI4-Lite slave (combinational, captured on AR)
     always_comb begin : register_read_mux
         case (register_read_index)
-            REG_CTRL:          register_read_data = {23'd0, config_step_mode, 8'd0};
+            REG_CTRL:          register_read_data = {22'd0, config_frame_check_off, config_step_mode, 8'd0};
             REG_JOB_ID:        register_read_data = config_job_id;
             REG_NODES_IN_JOB:  register_read_data = config_node_count;
             REG_NUM_TIMESTEPS: register_read_data = config_timestep_count;
             REG_TIMEOUT:       register_read_data = config_timeout_cycles;
-            REG_STATUS:        register_read_data = {19'd0, error_load_bad, error_node_fail, error_unexpected,
+            REG_STATUS:        register_read_data = {18'd0, error_frame_loss, error_load_bad, error_node_fail, error_unexpected,
                                                      error_timeout, error_start_early, 3'd0,
                                                      (barrier_state == BARRIER_PAUSED), run_finished,
                                                      barrier_running, weights_loaded,
@@ -470,6 +564,8 @@ module snn_barrier_master import snn_pkg::*; (
             REG_IRQ_EN:        register_read_data = {29'd0, config_irq_enable};
             REG_LAST_SRC:      register_read_data = {24'd0, last_source_node};
             REG_FAIL_SRC:      register_read_data = {24'd0, failed_source_node};
+            REG_FRAME_CHECK:   register_read_data = {checked_spike_received, checked_spike_expected};
+            REG_OUT_FRAMES:    register_read_data = {out_frames_delivered, out_frames_sent};
             default:           register_read_data = '0;
         endcase
     end
@@ -485,7 +581,7 @@ module snn_barrier_master import snn_pkg::*; (
             tick_valid_reg <= (barrier_next_state == BARRIER_SEND_TICK);
             irq_reg        <= (config_irq_enable[0] & run_finished) |
                               (config_irq_enable[1] & (error_start_early | error_timeout | error_unexpected |
-                                                       error_node_fail | error_load_bad)) |
+                                                       error_node_fail | error_load_bad | error_frame_loss)) |
                               (config_irq_enable[2] & (barrier_state == BARRIER_PAUSED));
         end
     end

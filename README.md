@@ -283,7 +283,7 @@ reports `BLOCKED` (not a test result).
 |---|---|
 | `tb_snn_pmod_link_phy` | Two boards on one Pmod cable: bring-up, exact delivery, bit errors never accepted, cable pull, link reset, illegal FSM states, wrong role / cable never causes contention |
 | `tb_snn_system_pmod` | Six AUP-ZU3 boards on Pmod cables, master in the middle (one cable reversed, fixed by a role switch): two-sided enumeration, weight load barrier, runs, hung core, cable pulled mid-run, recovery |
-| `tb_snn_system` | Same six-board scenario on the Aurora link model |
+| `tb_snn_system` | Same six-board scenario on the Aurora link model, plus a spike frame lost whole on a cable mid-run: the lost-frame check (frame counts in `DONE`) stops the run with `err_frame_loss`, the rerun is clean |
 | `tb_snn_system_mnist` | MNIST split over 3 boards with real `snn_neuron_core`s (hidden layer on FPGA0 + FPGA1, outputs on FPGA2): load, clear, persistent image input, 25-timestep runs; every class count equals the Python golden model |
 | `tb_snn_system_mnist_pmod` | The same on three complete board tops (`snn_fpga_top_aup_zu3`: node + core) over the Pmod PHY and cable model |
 | `tb_snn_system_mnist_host` | The same 3-FPGA run driven by the real A53 host code: `sw/snn_host` records its register / DMA traffic (`sw/snn_host/sim/record.sh`), the testbench replays it |
