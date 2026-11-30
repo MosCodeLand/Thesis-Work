@@ -1,0 +1,21 @@
+# simulator outputs (run scripts write to $TEMP, these catch local runs)
+*.vvp
+*.vcd
+*.fst
+*.lxt
+obj_dir/
+# Vivado
+*.jou
+*.log
+.Xil/
+vivado*.str
+# Python
+__pycache__/
+*.pyc
+# datasets live outside the repo (snn/SNNPY/data_location.py)
+snn/data/
+# editors / OS
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini

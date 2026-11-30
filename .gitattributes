@@ -1,0 +1,4 @@
+# keep LF everywhere (bash scripts break with CRLF); binaries untouched
+* text=auto eol=lf
+*.pt binary
+*.gz binary

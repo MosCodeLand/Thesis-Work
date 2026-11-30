@@ -1,0 +1,7 @@
+accuracy same timestep (snn_mnist_top), 25 timesteps, 100 images: 99.00%
+accuracy pipelined (snn_neuron_core), 25 timesteps, 100 images: 100.00%
+accuracy pipelined, +1 timestep, 26 timesteps, 100 images: 99.00%
+node 0: 12613 writes, 50176 weights, segments [(1, 0, 64)]
+node 1: 12613 writes, 50176 weights, segments [(1, 64, 64)]
+node 2: 335 writes, 1280 weights, segments [(2, 0, 10)]
+vectors: 20 images, 25 timesteps, partition three, 1920 input words, golden pipelined predictions [7, 2, 1, 0, 4, 1, 4, 9, 5, 9, 0, 6, 9, 0, 1, 5, 9, 7, 3, 4], labels [7, 2, 1, 0, 4, 1, 4, 9, 5, 9, 0, 6, 9, 0, 1, 5, 9, 7, 3, 4]
